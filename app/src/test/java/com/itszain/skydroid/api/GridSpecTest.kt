@@ -45,12 +45,20 @@ class GridSpecTest {
         val grid = GridSpec(4, 4)
         val w = 1080
         val h = 1920
-        val whole = grid.pixelRect("g1_1", "mc", w, h)!!
-        val topLeft = grid.pixelRect("g1_1", "tl", w, h)!!
-        assertTrue(whole[0] >= 0 && whole[1] >= 0)
-        assertTrue(whole[2] <= w && whole[3] <= h)
-        assertTrue(whole[2] - whole[0] > topLeft[2] - topLeft[0])
-        assertTrue(whole[3] - whole[1] > topLeft[3] - topLeft[1])
+        val cell = grid.cell("g1_1")!!
+        val cellW = ((cell.x1 - cell.x0) / 1000f * w)
+        val cellH = ((cell.y1 - cell.y0) / 1000f * h)
+        val zoomed = grid.pixelRect("g1_1", "tl", w, h)!!
+        val middle = grid.pixelRect("g1_1", "mc", w, h)!!
+        assertTrue(zoomed[0] >= 0 && zoomed[1] >= 0)
+        assertTrue(zoomed[2] <= w && zoomed[3] <= h)
+        assertTrue(middle[0] >= zoomed[0] && middle[1] >= zoomed[1])
+        assertTrue(middle[2] <= w && middle[3] <= h)
+        // A zoomed subcell is roughly one third of the full grid cell.
+        assertTrue(zoomed[2] - zoomed[0] < cellW * 0.5f)
+        assertTrue(zoomed[3] - zoomed[1] < cellH * 0.5f)
+        assertTrue(zoomed[2] - zoomed[0] > cellW * 0.2f)
+        assertTrue(zoomed[3] - zoomed[1] > cellH * 0.2f)
     }
 
     @Test
