@@ -267,6 +267,21 @@ class AgentEngine(
         var advice: String? = null
         var invalidResponses = 0
         var ownScreenAttempts = 0
+        // Loop detection memory.
+        val stuckKeys = ArrayList<String>()          // actions already executed on this unchanged screen
+        val recentVisits = ArrayDeque<String>()      // "screenHash|loopKey" pairs within the recent window
+        var duplicateBlocks = 0
+
+        fun resetLoopMemory() {
+            stuckKeys.clear()
+            recentVisits.clear()
+            duplicateBlocks = 0
+            invalidResponses = 0
+            noChangeStreak = 0
+            previousSignature = null
+            lastActionKey = null
+            repeatCount = 0
+        }
 
         while (currentCoroutineContext().isActive) {
             awaitPauseIfNeeded()
@@ -277,6 +292,7 @@ class AgentEngine(
                     message = "نفّذت $stepBudget خطوة دون إكمال المهمة. أضف توجيهاً أو ارفع الحد الأقصى من الإعدادات ثم اضغط «متابعة».",
                     speak = "أحتاج مساعدتك"
                 )
+                resetLoopMemory()
                 stepBudget += prefs.maxSteps.coerceIn(5, 60)
                 step--
                 advice = "You reached the step limit and the user asked you to continue. Continue from the current screen."
@@ -307,6 +323,7 @@ class AgentEngine(
                             message = "التطبيق الحالي يمنع التقاط الشاشة (شاشة محمية مثل تطبيقات البنوك أو المحتوى المحمي). أنجز هذه الخطوة بنفسك أو انتقل لتطبيق آخر ثم اضغط «متابعة».",
                             speak = "الشاشة محمية، أحتاج مساعدتك"
                         )
+                        resetLoopMemory()
                         step--
                         advice = "The previous screenshot was blocked by a secure window. Continue from the screen the user left."
                         continue
@@ -350,9 +367,16 @@ class AgentEngine(
 
             // 2. Detect whether the previous action changed the screen.
             val prevSig = previousSignature
+            var screenChanged = true
             if (prevSig != null) {
                 val changed = frame.signature.changedFrom(prevSig)
-                if (changed) noChangeStreak = 0 else noChangeStreak++
+                screenChanged = changed
+                if (changed) {
+                    noChangeStreak = 0
+                    stuckKeys.clear()
+                } else {
+                    noChangeStreak++
+                }
                 val streak = noChangeStreak
                 SkyCore.update { st ->
                     val updated = st.steps.mapIndexed { idx, rec ->
@@ -368,13 +392,13 @@ class AgentEngine(
             }
             previousSignature = frame.signature
 
-            if (noChangeStreak >= 4) {
+            if (noChangeStreak >= 3) {
                 waitForUser(
                     title = "الشاشة لا تتغير",
                     message = "جرّبت عدة إجراءات دون أي تغيير ظاهر. قد يكون العنصر غير قابل للنقر أو أن التطبيق لا يستجيب. جرّب يدوياً أو اكتب توجيهاً ثم اضغط «متابعة».",
                     speak = "لا أرى تغييراً على الشاشة"
                 )
-                noChangeStreak = 0
+                resetLoopMemory()
                 SkyCore.update { it.copy(noChangeStreak = 0) }
                 advice = "Several actions produced no visible change. Try a different approach: a different target, scroll, press Back, or ask the user."
             }
@@ -491,6 +515,7 @@ class AgentEngine(
                     },
                     speak = if (cannot) "لا أستطيع إكمال المهمة" else "أحتاج مساعدتك لإكمال المهمة"
                 )
+                resetLoopMemory()
                 advice = "The user may have completed the blocked step manually or added guidance. Re-evaluate the goal from the current screen."
                 continue
             }
@@ -562,6 +587,7 @@ class AgentEngine(
                         message = "لا يمكنني الكتابة في حقول كلمات المرور أو الرموز السرية أو أرقام البطاقات. أدخل النص بنفسك ثم اضغط «متابعة».",
                         speak = "أدخل النص بنفسك من فضلك"
                     )
+                    resetLoopMemory()
                     advice = "The user was asked to fill a protected field manually. Check the screen again."
                     continue
                 }
@@ -604,6 +630,7 @@ class AgentEngine(
                         message = finalScribe.explanation.ifBlank { "هذا الحقل يحتاج نصاً يجب أن تدخله بنفسك (مثل كلمة مرور أو رمز تحقق). أدخله ثم اضغط «متابعة»." },
                         speak = "أحتاجك لإدخال النص بنفسك"
                     )
+                    resetLoopMemory()
                     advice = "The user was asked to type the sensitive text manually. Check the screen again."
                     continue
                 }
@@ -632,6 +659,72 @@ class AgentEngine(
                 }
                 openAppLabel = app.label
                 openAppPkg = app.packageName
+            }
+
+            // 4c. Loop guard: never execute the same ineffective action twice on an unchanged
+            // screen, and stop when the same action keeps recurring on the same screen.
+            val isWaitAction = action == DecisionProtocol.ACTION_WAIT
+            val loopTarget = when {
+                targetNode != null -> {
+                    val bx = (targetNode.centerX * 12 / frame.width.coerceAtLeast(1)).coerceIn(0, 11)
+                    val by = (targetNode.centerY * 12 / frame.height.coerceAtLeast(1)).coerceIn(0, 11)
+                    "node:${targetNode.displayLabel().take(24)}@$bx:$by"
+                }
+                targetId?.startsWith("g") == true ->
+                    "grid:$targetId/${answers.zoom?.takeIf { it in GridSpec.ZOOM_IDS } ?: "mc"}"
+                else -> "-"
+            }
+            val loopKey = "$action|$loopTarget|${openAppPkg ?: typedText?.hashCode() ?: 0}"
+            val pairKey = "${frame.signature.coarseHash()}|$loopKey"
+            val priorVisits = if (isWaitAction) 0 else recentVisits.count { it == pairKey }
+            if (!isWaitAction) {
+                if (!screenChanged && stuckKeys.contains(loopKey)) {
+                    duplicateBlocks++
+                    val rec = StepRecord(
+                        index = step,
+                        actionCode = action,
+                        label = RiskHeuristics.actionLabel(action),
+                        detail = targetDetail,
+                        outcome = "مكرر — لم يُنفَّذ",
+                        apiMs = apiMs,
+                        totalMs = SystemClock.elapsedRealtime() - totalStart
+                    )
+                    SkyCore.update { st -> st.copy(steps = (st.steps + rec).takeLast(80)) }
+                    if (duplicateBlocks >= 2) {
+                        waitForUser(
+                            title = "يبدو أنني أكرر نفس المحاولة",
+                            message = "أحاول تنفيذ نفس الإجراء على نفس الشاشة دون أي تغيير. أخبرني بما يجب فعله، أو غيّر الشاشة بنفسك ثم اضغط «متابعة».",
+                            speak = "أحتاج مساعدتك، أنا أكرر نفس المحاولة"
+                        )
+                        resetLoopMemory()
+                        advice = "You were stuck repeating the same ineffective action on an unchanged screen and the user was asked for help. Take a genuinely different approach or follow the user's guidance."
+                        continue
+                    }
+                    advice = "BLOCKED DUPLICATE: the ${RiskHeuristics.actionLabel(action)} action on the same target was already executed on this exact unchanged screen and produced no visible change, so it was NOT executed again. Choose a different action or target from the current screen, or ask_user."
+                    // Give a pending (slow) transition one more chance to finish before re-asking.
+                    delay(if (prefs.patientMode) 650L else 350L)
+                    continue
+                }
+                if (priorVisits >= 2) {
+                    val rec = StepRecord(
+                        index = step,
+                        actionCode = action,
+                        label = RiskHeuristics.actionLabel(action),
+                        detail = targetDetail,
+                        outcome = "حلقة متكررة — توقفت",
+                        apiMs = apiMs,
+                        totalMs = SystemClock.elapsedRealtime() - totalStart
+                    )
+                    SkyCore.update { st -> st.copy(steps = (st.steps + rec).takeLast(80)) }
+                    waitForUser(
+                        title = "اكتشفت حلقة متكررة",
+                        message = "أعود إلى نفس الشاشة وأنفّذ نفس الإجراء منذ عدة خطوات دون إكمال المهمة. وجّهني بطريقة مختلفة أو أغلق الشاشة الحالية ثم اضغط «متابعة».",
+                        speak = "اكتشفت حلقة متكررة، أحتاج توجيهك"
+                    )
+                    resetLoopMemory()
+                    advice = "A loop was detected: the same action was performed on the same screen repeatedly without progress. Use a completely different strategy or follow the user's guidance."
+                    continue
+                }
             }
 
             // 4d. Confirmation gate.
@@ -723,12 +816,22 @@ class AgentEngine(
                     step = step
                 )
             }
+            val patient = prefs.patientMode
             val cursorMs = (if (fastest) minOf(prefs.cursorDurationMs, 120) else prefs.cursorDurationMs).toLong()
             var ok = true
             var failure: String? = null
-            var extraDelay = 0L
             var detailForStep = targetDetail
-            val settleBase = if (fastest) 330L else 520L
+            // Adaptive settle pacing: the screen must be quiet (no accessibility events from the
+            // foreground app) before the next screenshot. Caps keep constantly animating apps
+            // from blocking forever, while slow devices get generous patience.
+            val quietMs = when {
+                patient -> 620L
+                fastest -> 260L
+                else -> 340L
+            }
+            var settleMin = if (patient) 380L else if (fastest) 150L else 190L
+            var settleMax = if (patient) 4200L else if (fastest) 2200L else 2800L
+            var waitOnlyMs = 0L
 
             when (action) {
                 DecisionProtocol.ACTION_TAP -> {
@@ -739,6 +842,9 @@ class AgentEngine(
                         if (targetNode != null) executor.clickNode(targetNode) else executor.tapPoint(targetX, targetY)
                     }
                     if (!ok) failure = "تعذّر النقر على العنصر"
+                    // A tap can open a new screen or launch an app; wait for it to settle.
+                    settleMin = if (patient) 340L else if (fastest) 130L else 170L
+                    settleMax = if (patient) 5200L else if (fastest) 2600L else 3200L
                 }
                 DecisionProtocol.ACTION_LONG_PRESS -> {
                     overlays.moveCursorTo(targetX, targetY, cursorMs, targetRect, RiskHeuristics.actionLabel(action))
@@ -748,6 +854,8 @@ class AgentEngine(
                         if (targetNode != null) executor.longClickNode(targetNode) else executor.longPressPoint(targetX, targetY)
                     }
                     if (!ok) failure = "تعذّر الضغط المطوّل على العنصر"
+                    settleMin = if (patient) 340L else if (fastest) 140L else 180L
+                    settleMax = if (patient) 3600L else 2400L
                 }
                 DecisionProtocol.ACTION_TYPE_TEXT -> {
                     val textToType = typedText.orEmpty()
@@ -769,14 +877,16 @@ class AgentEngine(
                     }
                     ok = outcome.success
                     if (!ok) failure = outcome.failure ?: "تعذّرت الكتابة في الحقل"
-                    extraDelay = 140L
+                    settleMin = if (patient) 420L else if (fastest) 190L else 230L
+                    settleMax = if (patient) 4000L else 2400L
                 }
                 DecisionProtocol.ACTION_PRESS_ENTER -> {
                     detailForStep = "-"
                     overlays.showLabel("إدخال / إرسال ⏎", frame.width / 2, (frame.height * 0.6f).toInt().coerceAtLeast(140), 1100L)
                     ok = executor.pressEnter()
                     if (!ok) failure = "لم أجد زر الإدخال/الإرسال — جرّب النقر على زر الإرسال مباشرة"
-                    extraDelay = 160L
+                    settleMin = if (patient) 360L else if (fastest) 150L else 180L
+                    settleMax = if (patient) 4800L else if (fastest) 2600L else 3000L
                 }
                 DecisionProtocol.ACTION_SCROLL_DOWN,
                 DecisionProtocol.ACTION_SCROLL_UP,
@@ -843,26 +953,30 @@ class AgentEngine(
                     val dur = if (fastest) 170L else 250L
                     ok = withPassThrough { executor.swipe(sx, sy, ex, ey, dur) }
                     if (!ok) failure = "تعذّر تنفيذ التمرير"
-                    extraDelay = if (fastest) 70L else 120L
+                    settleMin = if (patient) 280L else if (fastest) 90L else 120L
+                    settleMax = if (patient) 3200L else if (fastest) 1400L else 1800L
                 }
                 DecisionProtocol.ACTION_BACK -> {
                     detailForStep = "-"
                     overlays.showLabel("رجوع", frame.width / 2, (frame.height - 170).coerceAtLeast(140), 850L)
                     ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                     if (!ok) failure = "تعذّر تنفيذ زر الرجوع"
-                    extraDelay = 130L
+                    settleMin = if (patient) 420L else if (fastest) 180L else 210L
+                    settleMax = if (patient) 4200L else 2600L
                 }
                 DecisionProtocol.ACTION_HOME -> {
                     detailForStep = "-"
                     ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                     if (!ok) failure = "تعذّر الانتقال للشاشة الرئيسية"
-                    extraDelay = 200L
+                    settleMin = if (patient) 420L else if (fastest) 180L else 210L
+                    settleMax = if (patient) 4600L else 2800L
                 }
                 DecisionProtocol.ACTION_RECENTS -> {
                     detailForStep = "-"
                     ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
                     if (!ok) failure = "تعذّر فتح قائمة التطبيقات الأخيرة"
-                    extraDelay = 200L
+                    settleMin = if (patient) 420L else if (fastest) 180L else 210L
+                    settleMax = if (patient) 4600L else 2800L
                 }
                 DecisionProtocol.ACTION_OPEN_APP -> {
                     val pkg = openAppPkg
@@ -870,13 +984,22 @@ class AgentEngine(
                     overlays.showLabel("فتح ${openAppLabel ?: "التطبيق"}", frame.width / 2, (frame.height * 0.5f).toInt(), 1400L)
                     ok = pkg != null && appRegistry.launch(pkg)
                     if (!ok) failure = "تعذّر فتح التطبيق المحدد"
-                    extraDelay = if (fastest) 500L else 750L
+                    if (ok && pkg != null) {
+                        // Cold starts on slow devices can take several seconds; wait until the
+                        // requested app is actually in front instead of screenshotting the launcher.
+                        SkyCore.update { it.copy(statusLine = "أنتظر فتح ${openAppLabel ?: "التطبيق"}…") }
+                        awaitAppInForeground(pkg, if (patient) 8500L else 5500L)
+                    }
+                    settleMin = if (patient) 240L else if (fastest) 150L else 180L
+                    settleMax = if (patient) 4500L else 2600L
                 }
                 DecisionProtocol.ACTION_WAIT -> {
                     detailForStep = "-"
                     overlays.showLabel("انتظار…", frame.width / 2, (frame.height * 0.5f).toInt(), 1000L)
                     ok = true
-                    extraDelay = if (fastest) 150L else 250L
+                    waitOnlyMs = if (patient) 1700L else if (fastest) 650L else 950L
+                    settleMin = 0L
+                    settleMax = 1500L
                 }
                 else -> {
                     ok = false
@@ -906,19 +1029,61 @@ class AgentEngine(
                     else -> null
                 }
             }
-            val actionKey = "$action|${answers.target ?: "-"}|${typedText?.hashCode() ?: 0}"
-            if (actionKey == lastActionKey) repeatCount++ else {
+            if (loopKey == lastActionKey) repeatCount++ else {
                 repeatCount = 0
-                lastActionKey = actionKey
+                lastActionKey = loopKey
             }
             if (repeatCount >= 1) {
                 advice = "You already repeated the exact same action on the same target ${repeatCount + 1} times. If nothing changes, pick a genuinely different action or target, scroll, press Back, or ask the user."
             }
-            delay(settleBase + extraDelay)
+            if (!isWaitAction) {
+                if (!stuckKeys.contains(loopKey)) stuckKeys.add(loopKey)
+                recentVisits.addLast(pairKey)
+                while (recentVisits.size > 12) recentVisits.removeFirst()
+                duplicateBlocks = 0
+                if (priorVisits == 1) {
+                    val warn = "Earlier you already performed this exact action on this same screen and came back to it. If this attempt does not change the screen, do NOT repeat it — switch to a different approach or ask the user."
+                    advice = if (advice.isNullOrBlank()) warn else "$advice $warn"
+                }
+            }
+
+            // 6b. Wait until the foreground app settles (or the action-specific cap is reached).
+            if (waitOnlyMs > 0L) {
+                SkyCore.update { it.copy(statusLine = "أنتظر قليلاً…") }
+                delay(waitOnlyMs)
+                awaitUiIdle(0L, quietMs, settleMax)
+            } else {
+                SkyCore.update { it.copy(statusLine = "أنتظر استقرار الشاشة…") }
+                awaitUiIdle(settleMin, quietMs, settleMax)
+            }
         }
     }
 
     // ------------------------------------------------------------- helpers
+
+    /**
+     * Waits [minDelayMs], then keeps waiting until the foreground app has produced no
+     * accessibility events for [quietMs], or until [maxWaitMs] elapses (so a video or constant
+     * animation cannot block the agent forever).
+     */
+    private suspend fun awaitUiIdle(minDelayMs: Long, quietMs: Long, maxWaitMs: Long) {
+        if (minDelayMs > 0L) delay(minDelayMs)
+        val deadline = SystemClock.uptimeMillis() + maxWaitMs.coerceAtLeast(0L)
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (service.millisSinceLastUiEvent() >= quietMs) return
+            delay(70L)
+        }
+    }
+
+    /** Polls until [pkg] is the foreground app or [timeoutMs] elapses. */
+    private suspend fun awaitAppInForeground(pkg: String, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceAtLeast(0L)
+        while (true) {
+            if (service.activeWindowPackage() == pkg) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            delay(130L)
+        }
+    }
 
     private suspend fun captureForDecision(fastest: Boolean): CaptureResult {
         var last: CaptureResult? = null

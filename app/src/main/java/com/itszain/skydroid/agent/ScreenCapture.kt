@@ -27,6 +27,18 @@ data class FrameSignature(
         val mean = sumDiff.toFloat() / samples.size.coerceAtLeast(1)
         return fraction > 0.012f || mean > 2.2f
     }
+
+    /**
+     * Quantized fingerprint used by the loop detector: identical layouts with small text changes
+     * (a wizard step, a counter) hash the same, so the engine can recognise returning screens.
+     */
+    fun coarseHash(): Long {
+        var h = 1125899906842597L
+        for (s in samples) {
+            h = 31L * h + (s shr 4)
+        }
+        return h
+    }
 }
 
 data class CapturedFrame(

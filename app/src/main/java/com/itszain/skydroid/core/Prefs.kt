@@ -62,6 +62,14 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_SHOW_BUBBLE, true)
         set(value) = sp.edit().putBoolean(KEY_SHOW_BUBBLE, value).apply()
 
+    /**
+     * Patient pacing for slow devices: longer quiet windows and timeouts after every action so
+     * the engine never screenshots a screen that is still loading or animating.
+     */
+    var patientMode: Boolean
+        get() = sp.getBoolean(KEY_PATIENT_MODE, true)
+        set(value) = sp.edit().putBoolean(KEY_PATIENT_MODE, value).apply()
+
     var apiKey: String
         get() = sanitizeApiKey(SecretStore.decrypt(sp.getString(KEY_API_KEY_ENC, null)))
         set(value) {
@@ -88,6 +96,7 @@ class Prefs(context: Context) {
         private const val KEY_REVIEW_EVERY_STEP = "review_every_step"
         private const val KEY_VOICE_REPLIES = "voice_replies"
         private const val KEY_AUTO_SEND_VOICE = "auto_send_voice"
+        private const val KEY_PATIENT_MODE = "patient_mode"
         const val PREFS_NAME = "skydroid_prefs"
         const val KEY_SHOW_BUBBLE = "show_bubble"
         private const val KEY_API_KEY_ENC = "api_key_enc"

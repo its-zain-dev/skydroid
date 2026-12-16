@@ -153,7 +153,7 @@ object DecisionProtocol {
                     put(ACTION_HOME, "Go to the Android home screen. Target is ignored.")
                     put(ACTION_RECENTS, "Open the recent-apps overview. Target is ignored.")
                     put(ACTION_OPEN_APP, "Launch or switch to an installed app chosen by the app_choice question. Target is ignored.")
-                    put(ACTION_WAIT, "Touch nothing and wait briefly for loading, animation, or a network response. Target is ignored.")
+                    put(ACTION_WAIT, "Touch nothing and wait for loading, animation, or a network response. Use this whenever the screen shows a spinner, skeleton, dimmed overlay, disabled controls or another transitional state; reassess on the next screen. Target is ignored.")
                     put(ACTION_ASK_USER, "Stop and ask the user for missing information, a decision, or to do a step manually. Use when blocked or ambiguous.")
                     put(ACTION_DONE, "Stop immediately because the goal is complete or cannot/should not proceed. Target is ignored.")
                 }
@@ -253,6 +253,8 @@ object DecisionProtocol {
         appendLine("- If login, password, OTP, CAPTCHA, payment, missing info, or an ambiguous choice blocks progress, choose progress=${PROGRESS_BLOCKED} and next_action=${ACTION_ASK_USER}.")
         appendLine("- Typing passwords, PINs, OTPs, card numbers or making payments is off-limits: mark risk=${RISK_REFUSE} and choose ${ACTION_ASK_USER}.")
         appendLine("- Prefer type_text with the field as target over tapping the field first. Use press_enter afterwards when the task needs submitting.")
+        appendLine("- The screenshot is captured after the previous action had time to settle. The device may still be slow: if the screen looks like a loading/transitional state, choose next_action=wait instead of tapping repeatedly.")
+        appendLine("- Never repeat an action that the action history marks as repeated, blocked as a duplicate, or unchanged; switch to a genuinely different target/action or ask_user.")
         appendLine("- Some actions (back, home, recents, wait, open_app, done, ask_user, press_enter) ignore the target; still choose a valid target ID.")
     }
 

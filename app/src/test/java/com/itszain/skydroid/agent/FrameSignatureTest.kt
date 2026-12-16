@@ -51,4 +51,13 @@ class FrameSignatureTest {
         val b = FrameSignature(IntArray(256) { 105 })
         assertTrue(b.changedFrom(a))
     }
+
+    @Test
+    fun `coarse hash is stable across tiny changes and differs across screens`() {
+        val a = FrameSignature(IntArray(256) { 100 })
+        val tiny = FrameSignature(IntArray(256) { 103 })
+        val different = FrameSignature(IntArray(256) { 180 })
+        org.junit.Assert.assertEquals(a.coarseHash(), tiny.coarseHash())
+        org.junit.Assert.assertNotEquals(a.coarseHash(), different.coarseHash())
+    }
 }

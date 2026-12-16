@@ -3,6 +3,7 @@ package com.itszain.skydroid.service
 import android.accessibilityservice.AccessibilityService
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -39,6 +40,9 @@ class SkyAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastAppPackage: String = ""
 
+    @Volatile
+    private var lastUiEventAt: Long = 0L
+
     var screenWidth: Int = 0
         private set
     var screenHeight: Int = 0
@@ -60,10 +64,23 @@ class SkyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val pkg = event.packageName?.toString()
+        // Track UI activity of the app under control so the engine can wait for the screen to
+        // settle before taking the next screenshot. Our own overlays and the status bar clock
+        // must never count as activity.
+        if (!pkg.isNullOrBlank() && pkg != packageName && pkg != "com.android.systemui") {
+            lastUiEventAt = SystemClock.uptimeMillis()
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString()
             if (!pkg.isNullOrBlank() && pkg != packageName) lastAppPackage = pkg
         }
+    }
+
+    /** Milliseconds since the foreground app last reported an accessibility event. */
+    fun millisSinceLastUiEvent(): Long {
+        val t = lastUiEventAt
+        if (t == 0L) return Long.MAX_VALUE / 4
+        return (SystemClock.uptimeMillis() - t).coerceAtLeast(0L)
     }
 
     override fun onInterrupt() {

@@ -221,6 +221,7 @@ private fun HomeScreen(
     var voiceReplies by remember(refreshTick) { mutableStateOf(prefs.voiceReplies) }
     var autoSendVoice by remember(refreshTick) { mutableStateOf(prefs.autoSendVoice) }
     var showBubble by remember(refreshTick) { mutableStateOf(prefs.showBubble) }
+    var patientMode by remember(refreshTick) { mutableStateOf(prefs.patientMode) }
 
     val canStart = serviceEnabled && SkyCore.controller != null && prefs.apiKey.isNotBlank()
 
@@ -738,6 +739,15 @@ private fun HomeScreen(
                     onCheckedChange = {
                         showBubble = it
                         prefs.showBubble = it
+                    }
+                )
+                SettingSwitchRow(
+                    title = "وضع الجهاز البطيء",
+                    subtitle = "انتظار أطول بعد كل إجراء حتى تستقر الشاشة قبل التقاط الصورة التالية (للأجهزة القديمة والبطيئة).",
+                    checked = patientMode,
+                    onCheckedChange = {
+                        patientMode = it
+                        prefs.patientMode = it
                     }
                 )
             }

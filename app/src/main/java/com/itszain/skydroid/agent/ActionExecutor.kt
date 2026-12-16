@@ -7,10 +7,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.itszain.skydroid.service.SkyAccessibilityService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -65,7 +67,7 @@ class ActionExecutor(private val service: SkyAccessibilityService) {
     }
 
     private suspend fun dispatch(gesture: GestureDescription): Boolean =
-        withTimeoutOrNull(4000L) {
+        withTimeoutOrNull(7000L) {
             withContext(Dispatchers.Main.immediate) {
                 suspendCancellableCoroutine { cont ->
                     val callback = object : AccessibilityService.GestureResultCallback() {
@@ -171,15 +173,25 @@ class ActionExecutor(private val service: SkyAccessibilityService) {
         } else {
             tapPoint(x, y)
         }
-        kotlinx.coroutines.delay(320)
 
-        val focused = findFocusedInput()
+        // Slow devices can take a while to open the keyboard and move input focus; poll instead
+        // of assuming a fixed delay is enough.
+        val focused = waitForFocusedInput(2200L)
         if (focused != null) {
             if (focused.isPassword) return InputOutcome(false, failure = "لا يمكن لـ SkyDroid الكتابة في حقول كلمات المرور. اكتبها بنفسك.")
             if (setTextDirect(focused, text)) return InputOutcome(true, "focused_set_text")
             if (pasteInto(focused, text)) return InputOutcome(true, "focused_paste")
         }
         return InputOutcome(false, failure = "تعذّر التركيز على حقل الكتابة. جرّب النقر على الحقل أولاً.")
+    }
+
+    private suspend fun waitForFocusedInput(timeoutMs: Long): AccessibilityNodeInfo? {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            findFocusedInput()?.let { return it }
+            if (SystemClock.uptimeMillis() >= deadline) return null
+            delay(140L)
+        }
     }
 
     private fun setTextDirect(node: AccessibilityNodeInfo, text: String): Boolean {
