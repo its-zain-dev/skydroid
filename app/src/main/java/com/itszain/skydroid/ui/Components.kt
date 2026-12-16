@@ -591,7 +591,7 @@ fun CommandComposer(
         }
     }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) voice.start() else voice.setError("إذن الميكروفون مطلوب للأوامر الصوتية.")
+        if (granted) voice.start() else voice.fail("إذن الميكروفون مطلوب للأوامر الصوتية.")
     }
     val onMicClick: () -> Unit = {
         if (voice.listening) {

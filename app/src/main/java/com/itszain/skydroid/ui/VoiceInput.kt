@@ -179,7 +179,7 @@ class VoiceBridge(private val activity: ComponentActivity) : VoiceInput.Listener
         input.destroy()
     }
 
-    fun setError(message: String) {
+    fun fail(message: String) {
         error = message
     }
 
