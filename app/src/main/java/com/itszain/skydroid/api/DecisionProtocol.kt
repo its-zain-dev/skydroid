@@ -317,7 +317,7 @@ object DecisionProtocol {
         val lower = (apiMessage + " " + (errorCode ?: "")).lowercase()
         val friendly = when {
             lower.contains("api key") && (lower.contains("not valid") || lower.contains("invalid") || lower.contains("api_key_invalid")) ->
-                "مفتاح Gemini API غير صالح. تأكد من نسخه كاملاً من Google AI Studio."
+                "مفتاح Gemini API غير صالح. انسخه كاملاً من Google AI Studio وتأكد من أن Generative Language API مفعّلة في المشروع."
             statusCode == 401 || statusCode == 403 ->
                 "المفتاح لا يملك صلاحية لاستخدام Gemini API. تحقق من المفتاح أو من تفعيل Gemini API في مشروعك."
             statusCode == 429 || lower.contains("resource_exhausted") || lower.contains("quota") ->

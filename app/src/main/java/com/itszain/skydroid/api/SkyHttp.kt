@@ -27,6 +27,16 @@ class SkyApiException(
     val friendly: String
 ) : Exception(friendly)
 
+/**
+ * Removes whitespace, bidi marks and any other invisible characters that can sneak in when a key
+ * is copied on an Arabic keyboard. Google API keys only contain ASCII letters, digits, '-' and '_'.
+ */
+fun sanitizeApiKey(raw: String): String = buildString(raw.length) {
+    for (ch in raw) {
+        if ((ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '-' || ch == '_') append(ch)
+    }
+}
+
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
 internal object SkyHttp {
@@ -92,27 +102,38 @@ class DecisionClient {
             }
         }
 
-    suspend fun validateKey(apiKey: String, model: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = buildJsonObject {
-                put("model", model)
-                putJsonArray("input") {
-                    add(buildJsonObject {
-                        put("type", "text")
-                        put("text", "SkyDroid connection test message. This is a connectivity check.")
-                    })
-                }
-                putJsonObject("questions") {
-                    putJsonObject("is_test") {
-                        put("type", "noul")
-                        put("instructions", "Is this a connection test message?")
+    /** Real connection test: throws [SkyApiException] when the key, model or endpoint is rejected. */
+    suspend fun validateKey(apiKey: String, model: String) = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("model", model)
+            putJsonArray("input") {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", "SkyDroid connection test message. This is a connectivity check.")
+                })
+            }
+            putJsonObject("questions") {
+                putJsonObject("is_test") {
+                    put("type", "choice")
+                    put("instructions", "Is this message a connection test?")
+                    putJsonObject("criteria") {
+                        put("yes", "The message says it is a SkyDroid connectivity check.")
+                        put("no", "The message is about anything else.")
                     }
                 }
-            }.toString()
-            val raw = SkyHttp.postJson("${SkyHttp.BASE_URL}/decisions", apiKey, body, callTimeoutSeconds = 25)
+            }
+        }.toString()
+        val raw = SkyHttp.postJson("${SkyHttp.BASE_URL}/decisions", apiKey, body, callTimeoutSeconds = 25)
+        try {
             DecisionProtocol.parseResponse(raw)
-            Unit
+        } catch (t: Throwable) {
+            throw SkyApiException(
+                -2,
+                t.message ?: "invalid response",
+                "وصل رد غير متوقع من Gemini Decisions أثناء اختبار الاتصال."
+            )
         }
+        Unit
     }
 }
 

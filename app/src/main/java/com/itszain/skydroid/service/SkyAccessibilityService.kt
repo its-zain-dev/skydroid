@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.itszain.skydroid.agent.AgentEngine
 import com.itszain.skydroid.agent.AppRegistry
@@ -114,6 +115,39 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     fun appLabel(pkg: String): String = appRegistry.labelForPackage(pkg)
+
+    /**
+     * Root node of the top-most application window. Accessibility overlay windows (the bubble,
+     * HUD and effect canvas) are not TYPE_APPLICATION, so they are never returned here even if
+     * one of them briefly holds input focus. A SkyDroid activity (home or panel) *is* returned,
+     * which lets the engine detect that its own UI is still in front.
+     */
+    fun topApplicationRoot(): AccessibilityNodeInfo? {
+        try {
+            val list = windows
+            if (list != null) {
+                val appWindows = list.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                val ordered = appWindows.sortedByDescending {
+                    (if (it.isActive) 4 else 0) + (if (it.isFocused) 2 else 0)
+                }
+                for (w in ordered) {
+                    val root = try {
+                        w.root
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (root != null) return root
+                }
+            }
+        } catch (_: Throwable) {
+            // fall through to rootInActiveWindow
+        }
+        return try {
+            rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     /** Best-effort package of the app the user is currently looking at (ignores our own windows). */
     fun activeWindowPackage(): String? {

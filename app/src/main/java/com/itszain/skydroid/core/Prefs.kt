@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.itszain.skydroid.api.sanitizeApiKey
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -61,20 +62,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_SHOW_BUBBLE, true)
         set(value) = sp.edit().putBoolean(KEY_SHOW_BUBBLE, value).apply()
 
-    @Volatile
-    private var cachedApiKey: String? = null
-
     var apiKey: String
-        get() {
-            cachedApiKey?.let { return it }
-            val value = SecretStore.decrypt(sp.getString(KEY_API_KEY_ENC, null))
-            cachedApiKey = value
-            return value
-        }
+        get() = sanitizeApiKey(SecretStore.decrypt(sp.getString(KEY_API_KEY_ENC, null)))
         set(value) {
-            val trimmed = value.trim()
-            cachedApiKey = trimmed
-            val encrypted = SecretStore.encrypt(trimmed)
+            val clean = sanitizeApiKey(value)
+            val encrypted = SecretStore.encrypt(clean)
             sp.edit().putString(KEY_API_KEY_ENC, encrypted).apply()
         }
 

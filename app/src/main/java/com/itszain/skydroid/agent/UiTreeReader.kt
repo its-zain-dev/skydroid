@@ -65,11 +65,11 @@ data class TreeSnapshot(
 class UiTreeReader(private val service: SkyAccessibilityService) {
 
     fun read(fastest: Boolean, screenW: Int, screenH: Int): TreeSnapshot {
-        val root = service.rootInActiveWindow
+        val root = service.topApplicationRoot()
         val wpkg = root?.packageName?.toString()?.takeIf { it.isNotBlank() }
         val pkg = wpkg ?: service.activeWindowPackage() ?: ""
         val appLabel = service.appLabel(pkg)
-        if (root == null) {
+        if (root == null || pkg == service.packageName) {
             return TreeSnapshot(pkg, appLabel, emptyList(), emptyList(), "", emptyList())
         }
 

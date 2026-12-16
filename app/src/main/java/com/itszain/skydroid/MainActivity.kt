@@ -80,6 +80,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.itszain.skydroid.api.DecisionClient
 import com.itszain.skydroid.api.SkyApiException
+import com.itszain.skydroid.api.sanitizeApiKey
 import com.itszain.skydroid.core.AgentPhase
 import com.itszain.skydroid.core.Prefs
 import com.itszain.skydroid.core.SkyCore
@@ -250,11 +251,12 @@ private fun HomeScreen(
     }
 
     val saveKey: () -> Unit = {
-        val key = apiKeyDraft.trim()
+        val key = sanitizeApiKey(apiKeyDraft)
         if (key.isBlank()) {
             validationOk = false
             validationMsg = "أدخل مفتاح API أولاً."
         } else {
+            apiKeyDraft = key
             prefs.apiKey = key
             validationOk = true
             validationMsg = "تم حفظ المفتاح مشفّراً على هذا الجهاز."
@@ -262,22 +264,23 @@ private fun HomeScreen(
     }
 
     val validateKey: () -> Unit = {
-        val key = apiKeyDraft.trim()
+        val key = sanitizeApiKey(apiKeyDraft)
         if (key.isBlank()) {
             validationOk = false
             validationMsg = "أدخل مفتاح API أولاً."
         } else if (validating) {
             // already running
         } else {
-            prefs.apiKey = key
+            apiKeyDraft = key
             validating = true
             validationOk = null
             validationMsg = null
             scope.launch {
                 try {
                     DecisionClient().validateKey(key, prefs.decisionModel)
+                    prefs.apiKey = key
                     validationOk = true
-                    validationMsg = "تم الاتصال بـ Gemini Decisions بنجاح. المفتاح يعمل."
+                    validationMsg = "تم الاتصال بـ Gemini Decisions بنجاح، وحُفظ المفتاح."
                 } catch (e: SkyApiException) {
                     validationOk = false
                     validationMsg = e.friendly

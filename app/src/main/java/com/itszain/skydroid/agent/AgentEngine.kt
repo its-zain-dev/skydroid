@@ -266,6 +266,7 @@ class AgentEngine(
         var repeatCount = 0
         var advice: String? = null
         var invalidResponses = 0
+        var ownScreenAttempts = 0
 
         while (currentCoroutineContext().isActive) {
             awaitPauseIfNeeded()
@@ -319,12 +320,33 @@ class AgentEngine(
                 }
             }
             if (frame.tree.packageName == service.packageName) {
-                failTask(
-                    "لم أغادر شاشة SkyDroid",
-                    "ما زالت شاشة SkyDroid ظاهرة. أغلق اللوحة أو انتقل إلى التطبيق الذي تريد التحكم به ثم أعد المحاولة."
-                )
-                return
+                ownScreenAttempts++
+                if (ownScreenAttempts > 4) {
+                    failTask(
+                        "لم أغادر شاشة SkyDroid",
+                        "ما زالت شاشة SkyDroid ظاهرة. أغلق اللوحة أو انتقل إلى التطبيق الذي تريد التحكم به ثم أعد المحاولة."
+                    )
+                    return
+                }
+                step-- // this capture never reached Gemini; do not charge the step budget
+                if (SkyCore.panelVisible.value) {
+                    SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أغلق اللوحة…") }
+                    awaitPanelClosed(900L)
+                } else {
+                    // SkyDroid's own home screen is in front (e.g. a task submitted from the
+                    // floating panel over the home screen, or a retry that revealed it again).
+                    // Leave through Home so the agent starts from a real app screen.
+                    SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أغادر شاشة SkyDroid…") }
+                    try {
+                        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    } catch (_: Throwable) {
+                        // ignore; the next capture will tell us whether it worked
+                    }
+                    delay(if (fastest) 420L else 520L)
+                }
+                continue
             }
+            ownScreenAttempts = 0
 
             // 2. Detect whether the previous action changed the screen.
             val prevSig = previousSignature
@@ -900,7 +922,7 @@ class AgentEngine(
 
     private suspend fun captureForDecision(fastest: Boolean): CaptureResult {
         var last: CaptureResult? = null
-        for (attempt in 0 until 5) {
+        for (attempt in 0 until 3) {
             val res = frameGrabber.capture(
                 fastest = fastest,
                 beforeShot = {
@@ -912,8 +934,9 @@ class AgentEngine(
             last = res
             if (res is CaptureResult.Success) {
                 if (res.frame.tree.packageName != service.packageName) return res
-                // SkyDroid's own UI is still in front (panel closing, home screen not yet left…).
-                delay(300L)
+                // SkyDroid's own UI may still be fading out (panel closing…). Give it a moment;
+                // if it persists, the caller leaves our UI via Home and retries.
+                delay(220L)
             } else {
                 return res
             }
