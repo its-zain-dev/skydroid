@@ -1,0 +1,192 @@
+package com.itszain.skydroid.service
+
+import android.accessibilityservice.AccessibilityService
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.view.Display
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import com.itszain.skydroid.agent.AgentEngine
+import com.itszain.skydroid.agent.AppRegistry
+import com.itszain.skydroid.audio.TtsSpeaker
+import com.itszain.skydroid.core.Prefs
+import com.itszain.skydroid.core.SkyCore
+import com.itszain.skydroid.overlay.OverlayController
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+
+data class ScreenshotOutcome(
+    val bitmap: Bitmap?,
+    val errorCode: Int
+) {
+    val isSecure: Boolean get() = errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+    val isInterval: Boolean get() = errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+    val isTransient: Boolean
+        get() = isInterval || errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
+}
+
+class SkyAccessibilityService : AccessibilityService() {
+
+    private lateinit var prefs: Prefs
+    private lateinit var appRegistry: AppRegistry
+    private lateinit var tts: TtsSpeaker
+    private lateinit var overlays: OverlayController
+    private var engine: AgentEngine? = null
+
+    @Volatile
+    private var lastAppPackage: String = ""
+
+    var screenWidth: Int = 0
+        private set
+    var screenHeight: Int = 0
+        private set
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        prefs = Prefs(this)
+        appRegistry = AppRegistry(this)
+        tts = TtsSpeaker(this)
+        overlays = OverlayController(this, prefs)
+        engine = AgentEngine(this, prefs, overlays, appRegistry, tts)
+        updateMetrics()
+        SkyCore.setServiceConnected(true)
+        SkyCore.controller = engine
+        overlays.attach()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString()
+            if (!pkg.isNullOrBlank() && pkg != packageName) lastAppPackage = pkg
+        }
+    }
+
+    override fun onInterrupt() {
+        // Nothing to interrupt: gestures are short and independently dispatched.
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateMetrics()
+        if (::overlays.isInitialized) overlays.onScreenChanged()
+    }
+
+    override fun onDestroy() {
+        try {
+            engine?.shutdown()
+        } catch (_: Throwable) {
+            // ignore
+        }
+        try {
+            if (::overlays.isInitialized) overlays.detach()
+        } catch (_: Throwable) {
+            // ignore
+        }
+        try {
+            if (::tts.isInitialized) tts.shutdown()
+        } catch (_: Throwable) {
+            // ignore
+        }
+        engine = null
+        SkyCore.setServiceConnected(false)
+        instance = null
+        super.onDestroy()
+    }
+
+    fun updateMetrics() {
+        try {
+            val bounds = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                screenWidth = bounds.width()
+                screenHeight = bounds.height()
+                return
+            }
+        } catch (_: Throwable) {
+            // fallback below
+        }
+        val dm = resources.displayMetrics
+        screenWidth = dm.widthPixels.coerceAtLeast(1)
+        screenHeight = dm.heightPixels.coerceAtLeast(1)
+    }
+
+    fun appLabel(pkg: String): String = appRegistry.labelForPackage(pkg)
+
+    /** Best-effort package of the app the user is currently looking at (ignores our own windows). */
+    fun activeWindowPackage(): String? {
+        try {
+            val list = windows
+            if (list != null) {
+                val appWindows = list.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                val ordered = appWindows.sortedByDescending { (if (it.isFocused) 2 else 0) + (if (it.isActive) 1 else 0) }
+                for (w in ordered) {
+                    val pkg = try {
+                        w.root?.packageName?.toString()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (!pkg.isNullOrBlank() && pkg != packageName) return pkg
+                }
+            }
+        } catch (_: Throwable) {
+            // ignore and use last event package
+        }
+        return lastAppPackage.takeIf { it.isNotBlank() && it != packageName }
+    }
+
+    /**
+     * Takes a full-display screenshot through the accessibility API.
+     * The caller must hide its own overlays beforehand (their alpha is set to 0).
+     */
+    suspend fun captureScreenBitmap(): ScreenshotOutcome = withTimeoutOrNull(4500L) {
+        suspendCancellableCoroutine { cont ->
+            val callback = object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    var bitmap: Bitmap? = null
+                    try {
+                        val buffer = screenshot.hardwareBuffer
+                        try {
+                            val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                            if (wrapped != null) {
+                                bitmap = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                wrapped.recycle()
+                            }
+                        } finally {
+                            buffer.close()
+                        }
+                    } catch (_: Throwable) {
+                        bitmap = null
+                    }
+                    if (cont.isActive) {
+                        cont.resume(
+                            ScreenshotOutcome(
+                                bitmap = bitmap,
+                                errorCode = if (bitmap != null) 0 else AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
+                            )
+                        )
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    if (cont.isActive) cont.resume(ScreenshotOutcome(null, errorCode))
+                }
+            }
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+            } catch (_: Throwable) {
+                if (cont.isActive) cont.resume(ScreenshotOutcome(null, -100))
+            }
+        }
+    } ?: ScreenshotOutcome(null, -200)
+
+    companion object {
+        @Volatile
+        var instance: SkyAccessibilityService? = null
+            private set
+
+        fun isConnected(): Boolean = instance != null
+    }
+}

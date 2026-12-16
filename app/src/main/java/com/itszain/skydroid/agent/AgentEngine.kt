@@ -1,0 +1,1032 @@
+package com.itszain.skydroid.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.os.SystemClock
+import com.itszain.skydroid.api.DecisionAnswers
+import com.itszain.skydroid.api.DecisionClient
+import com.itszain.skydroid.api.DecisionProtocol
+import com.itszain.skydroid.api.DecisionStepInput
+import com.itszain.skydroid.api.GridSpec
+import com.itszain.skydroid.api.ScribeClient
+import com.itszain.skydroid.api.ScribeResult
+import com.itszain.skydroid.api.SkyApiException
+import com.itszain.skydroid.audio.TtsSpeaker
+import com.itszain.skydroid.core.AgentPhase
+import com.itszain.skydroid.core.AgentUiState
+import com.itszain.skydroid.core.PendingConfirmation
+import com.itszain.skydroid.core.Prefs
+import com.itszain.skydroid.core.SkyController
+import com.itszain.skydroid.core.SkyCore
+import com.itszain.skydroid.core.StepRecord
+import com.itszain.skydroid.overlay.EffectCanvasView
+import com.itszain.skydroid.overlay.OverlayController
+import com.itszain.skydroid.service.SkyAccessibilityService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * The SkyDroid agent loop.
+ *
+ * Each step:
+ *   1. capture one downscaled screenshot + accessibility tree
+ *   2. ask Gemini Decisions (a single /v1beta/decisions call with closed-ended questions)
+ *   3. apply safety rules and (when needed) ask the user to confirm
+ *   4. optionally ask the typing module (Scribe) for text when the action is type_text
+ *   5. animate the cursor to the target and execute the action
+ *   6. loop, detecting "no visible change" and asking the user when stuck
+ *
+ * Lives inside the accessibility service; the whole loop runs on the main dispatcher while
+ * networking and bitmap work happen on IO/Default dispatchers.
+ */
+class AgentEngine(
+    private val service: SkyAccessibilityService,
+    private val prefs: Prefs,
+    private val overlays: OverlayController,
+    private val appRegistry: AppRegistry,
+    private val tts: TtsSpeaker
+) : SkyController {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val decisionClient = DecisionClient()
+    private val scribeClient = ScribeClient()
+    private val treeReader = UiTreeReader(service)
+    private val frameGrabber = FrameGrabber(service, treeReader)
+    private val executor = ActionExecutor(service)
+
+    private var job: Job? = null
+    private var confirmDeferred: CompletableDeferred<Boolean>? = null
+    private var userDeferred: CompletableDeferred<String?>? = null
+    private var pauseDeferred: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var pauseRequested = false
+
+    init {
+        scope.launch {
+            while (isActive) {
+                val st = SkyCore.state.value
+                if ((st.phase == AgentPhase.THINKING || st.phase == AgentPhase.ACTING) && st.startedAtMs > 0L) {
+                    val elapsed = (System.currentTimeMillis() - st.startedAtMs).coerceAtLeast(0L)
+                    if (elapsed != st.elapsedMs) {
+                        SkyCore.update { it.copy(elapsedMs = elapsed) }
+                    }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- lifecycle
+
+    override fun startTask(goal: String, initialDelayMs: Long) {
+        val trimmed = goal.trim()
+        if (trimmed.isEmpty()) return
+        val apiKey = prefs.apiKey
+        if (apiKey.isBlank()) {
+            job?.cancel()
+            job = null
+            resetWaiters()
+            overlays.clearTarget()
+            SkyCore.setState(
+                AgentUiState(
+                    phase = AgentPhase.ERROR,
+                    goal = trimmed,
+                    statusLine = "مفتاح API غير مُعد",
+                    decisionModel = prefs.decisionModel,
+                    speedMode = prefs.speedMode,
+                    maxSteps = prefs.maxSteps,
+                    noticeTitle = "لم يتم إعداد مفتاح Gemini API",
+                    noticeMessage = "أضف مفتاح API من إعدادات SkyDroid ثم أعد المحاولة.",
+                    errorMessage = "أضف مفتاح API من إعدادات SkyDroid ثم أعد المحاولة.",
+                    startedAtMs = System.currentTimeMillis()
+                )
+            )
+            tts.speak(prefs, "أضف مفتاح جيميني أولا")
+            openPanel("attention")
+            return
+        }
+        job?.cancel()
+        job = null
+        resetWaiters()
+        pauseRequested = false
+        overlays.clearTarget()
+        SkyCore.setState(
+            AgentUiState(
+                phase = AgentPhase.THINKING,
+                goal = trimmed,
+                statusLine = "أجهّز الشاشة…",
+                decisionModel = prefs.decisionModel,
+                speedMode = prefs.speedMode,
+                maxSteps = prefs.maxSteps,
+                startedAtMs = System.currentTimeMillis()
+            )
+        )
+        tts.speak(prefs, "حسناً، بدأت العمل على طلبك")
+        job = scope.launch {
+            try {
+                runTask(trimmed, apiKey, initialDelayMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                currentCoroutineContext().ensureActive()
+                failTask("حدث خطأ غير متوقع", t.message?.take(200) ?: "خطأ غير معروف")
+            }
+        }
+    }
+
+    override fun stopTask(userMessage: String) {
+        val st = SkyCore.state.value
+        val wasActive = st.phase.isActive || job?.isActive == true
+        job?.cancel()
+        job = null
+        pauseRequested = false
+        resetWaiters()
+        overlays.clearTarget()
+        if (wasActive) {
+            SkyCore.update {
+                it.copy(
+                    phase = AgentPhase.CANCELLED,
+                    pending = null,
+                    statusLine = userMessage,
+                    noticeTitle = userMessage,
+                    noticeMessage = "أوقفت المهمة. يمكنك بدء طلب جديد في أي وقت.",
+                    errorMessage = null
+                )
+            }
+            tts.speak(prefs, userMessage)
+        }
+    }
+
+    override fun togglePause() {
+        val phase = SkyCore.state.value.phase
+        if (phase == AgentPhase.PAUSED) {
+            pauseRequested = false
+            val gate = pauseDeferred
+            pauseDeferred = null
+            SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أستأنف العمل…") }
+            gate?.complete(Unit)
+            return
+        }
+        if (phase == AgentPhase.THINKING || phase == AgentPhase.ACTING) {
+            pauseRequested = true
+            overlays.clearTarget()
+            SkyCore.update { it.copy(phase = AgentPhase.PAUSED, statusLine = "متوقف مؤقتاً — اضغط متابعة") }
+        }
+    }
+
+    override fun addGuidance(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        val st = SkyCore.state.value
+        if (st.goal.isBlank() || st.phase.isTerminal) return
+        SkyCore.update { it.copy(guidance = RiskHeuristics.mergeGuidance(it.guidance, t)) }
+    }
+
+    override fun confirmPending(allow: Boolean) {
+        val gate = confirmDeferred ?: return
+        SkyCore.update { it.copy(pending = null, statusLine = if (allow) "تم التأكيد — أنفّذ…" else "أُلغي الإجراء") }
+        gate.complete(allow)
+    }
+
+    override fun continueAfterUser(reply: String?) {
+        val gate = userDeferred ?: return
+        val txt = reply?.trim().orEmpty()
+        if (txt.isNotEmpty()) addGuidance(txt)
+        SkyCore.update { it.copy(noticeTitle = null, noticeMessage = null, errorMessage = null, statusLine = "أستأنف العمل…") }
+        gate.complete(txt.ifEmpty { null })
+    }
+
+    override fun retry() {
+        val goal = SkyCore.state.value.goal
+        if (goal.isNotBlank()) startTask(goal, initialDelayMs = 420L)
+    }
+
+    override fun dismissResult() {
+        if (!SkyCore.state.value.phase.isTerminal) return
+        overlays.clearAllEffects()
+        SkyCore.setState(
+            AgentUiState(
+                decisionModel = prefs.decisionModel,
+                speedMode = prefs.speedMode,
+                maxSteps = prefs.maxSteps,
+                statusLine = "جاهز"
+            )
+        )
+    }
+
+    override fun openPanel(mode: String) {
+        overlays.openPanel(mode)
+    }
+
+    override fun onPanelVisibilityChanged(visible: Boolean) {
+        SkyCore.setPanelVisible(visible)
+    }
+
+    override fun onPanelDestroyed() {
+        SkyCore.setPanelVisible(false)
+    }
+
+    fun shutdown() {
+        job?.cancel()
+        job = null
+        pauseRequested = false
+        resetWaiters()
+        scope.cancel()
+    }
+
+    private fun resetWaiters() {
+        confirmDeferred?.let { if (it.isActive) it.complete(false) }
+        confirmDeferred = null
+        userDeferred?.let { if (it.isActive) it.cancel() }
+        userDeferred = null
+        pauseDeferred = null
+    }
+
+    // ----------------------------------------------------------- main loop
+
+    private suspend fun runTask(goal: String, apiKey: String, initialDelayMs: Long) {
+        if (initialDelayMs > 0L) delay(initialDelayMs)
+        awaitPanelClosed(1000L)
+
+        var step = 0
+        var stepBudget = prefs.maxSteps.coerceIn(5, 60)
+        var previousSignature: FrameSignature? = null
+        var noChangeStreak = 0
+        var lastActionKey: String? = null
+        var repeatCount = 0
+        var advice: String? = null
+        var invalidResponses = 0
+
+        while (currentCoroutineContext().isActive) {
+            awaitPauseIfNeeded()
+            step++
+            if (step > stepBudget) {
+                waitForUser(
+                    title = "وصلت إلى الحد الأقصى من الخطوات",
+                    message = "نفّذت $stepBudget خطوة دون إكمال المهمة. أضف توجيهاً أو ارفع الحد الأقصى من الإعدادات ثم اضغط «متابعة».",
+                    speak = "أحتاج مساعدتك"
+                )
+                stepBudget += prefs.maxSteps.coerceIn(5, 60)
+                step--
+                advice = "You reached the step limit and the user asked you to continue. Continue from the current screen."
+                continue
+            }
+
+            val fastest = prefs.isFastest
+            val totalStart = SystemClock.elapsedRealtime()
+            SkyCore.update {
+                it.copy(
+                    phase = AgentPhase.THINKING,
+                    step = step,
+                    maxSteps = stepBudget,
+                    statusLine = "أقرأ الشاشة…",
+                    decisionModel = prefs.decisionModel,
+                    speedMode = prefs.speedMode
+                )
+            }
+
+            // 1. Capture the screen (overlays are hidden around the screenshot call).
+            val capture = captureForDecision(fastest)
+            val frame: CapturedFrame = when (capture) {
+                is CaptureResult.Success -> capture.frame
+                is CaptureResult.Failure -> {
+                    if (capture.secure) {
+                        waitForUser(
+                            title = "الشاشة محمية",
+                            message = "التطبيق الحالي يمنع التقاط الشاشة (شاشة محمية مثل تطبيقات البنوك أو المحتوى المحمي). أنجز هذه الخطوة بنفسك أو انتقل لتطبيق آخر ثم اضغط «متابعة».",
+                            speak = "الشاشة محمية، أحتاج مساعدتك"
+                        )
+                        step--
+                        advice = "The previous screenshot was blocked by a secure window. Continue from the screen the user left."
+                        continue
+                    } else {
+                        failTask(
+                            "تعذّر التقاط الشاشة",
+                            "لم أستطع قراءة الشاشة الحالية. تأكد من تفعيل خدمة SkyDroid ومن إبقاء الشاشة مضاءة، ثم أعد المحاولة."
+                        )
+                        return
+                    }
+                }
+            }
+            if (frame.tree.packageName == service.packageName) {
+                failTask(
+                    "لم أغادر شاشة SkyDroid",
+                    "ما زالت شاشة SkyDroid ظاهرة. أغلق اللوحة أو انتقل إلى التطبيق الذي تريد التحكم به ثم أعد المحاولة."
+                )
+                return
+            }
+
+            // 2. Detect whether the previous action changed the screen.
+            val prevSig = previousSignature
+            if (prevSig != null) {
+                val changed = frame.signature.changedFrom(prevSig)
+                if (changed) noChangeStreak = 0 else noChangeStreak++
+                val streak = noChangeStreak
+                SkyCore.update { st ->
+                    val updated = st.steps.mapIndexed { idx, rec ->
+                        if (idx == st.steps.lastIndex && rec.changed == null) {
+                            if (changed) rec.copy(changed = true)
+                            else rec.copy(changed = false, outcome = if (rec.outcome == "تم") "تم — بلا تغيير ظاهر" else rec.outcome)
+                        } else {
+                            rec
+                        }
+                    }
+                    st.copy(steps = updated, noChangeStreak = streak)
+                }
+            }
+            previousSignature = frame.signature
+
+            if (noChangeStreak >= 4) {
+                waitForUser(
+                    title = "الشاشة لا تتغير",
+                    message = "جرّبت عدة إجراءات دون أي تغيير ظاهر. قد يكون العنصر غير قابل للنقر أو أن التطبيق لا يستجيب. جرّب يدوياً أو اكتب توجيهاً ثم اضغط «متابعة».",
+                    speak = "لا أرى تغييراً على الشاشة"
+                )
+                noChangeStreak = 0
+                SkyCore.update { it.copy(noChangeStreak = 0) }
+                advice = "Several actions produced no visible change. Try a different approach: a different target, scroll, press Back, or ask the user."
+            }
+
+            // 3. Build the Decisions request for this frame.
+            val tree = frame.tree
+            val grid = GridSpec.forScreen(frame.width, frame.height, fastest)
+            val maxNodeOptions = (255 - grid.cells.size).coerceAtLeast(16)
+            val nodeOptions = UiTreeReader.nodeOptions(tree.nodes.take(maxNodeOptions), frame.width, frame.height)
+            val historyLines = SkyCore.state.value.steps.takeLast(12).map { RiskHeuristics.formatHistory(it) }
+            val effectiveAdvice = buildAdvice(advice, noChangeStreak, repeatCount)
+            val input = DecisionStepInput(
+                goal = goal,
+                guidance = SkyCore.state.value.guidance,
+                stepNumber = step,
+                maxSteps = stepBudget,
+                elapsedMs = (System.currentTimeMillis() - SkyCore.state.value.startedAtMs).coerceAtLeast(0L),
+                appLabel = tree.appLabel,
+                appPackage = tree.packageName,
+                orientation = if (frame.width > frame.height) "landscape" else "portrait",
+                screenWidth = frame.width,
+                screenHeight = frame.height,
+                fastest = fastest,
+                imageBase64 = frame.jpegBase64,
+                imageResolution = if (fastest) "low" else "medium",
+                nodeOptions = nodeOptions,
+                contextLines = tree.contextLines,
+                grid = grid,
+                apps = appRegistry.appOptions(),
+                historyLines = historyLines,
+                noChangeStreak = noChangeStreak,
+                advice = effectiveAdvice
+            )
+            val request = DecisionProtocol.buildRequest(input)
+            SkyCore.update {
+                it.copy(
+                    phase = AgentPhase.THINKING,
+                    statusLine = if (fastest) "أفكر بسرعة…" else "أفكر…",
+                    step = step
+                )
+            }
+            val decisionStart = SystemClock.elapsedRealtime()
+            val answers: DecisionAnswers = try {
+                decisionClient.decide(apiKey, prefs.decisionModel, request)
+            } catch (e: SkyApiException) {
+                currentCoroutineContext().ensureActive()
+                failTask("تعذّر الاتصال بـ Gemini", e.friendly)
+                return
+            }
+            currentCoroutineContext().ensureActive()
+            val apiMs = SystemClock.elapsedRealtime() - decisionStart
+            SkyCore.update {
+                it.copy(
+                    lastLatencyMs = apiMs,
+                    decisionModel = prefs.decisionModel,
+                    speedMode = prefs.speedMode
+                )
+            }
+            awaitPauseIfNeeded()
+
+            // 4. Interpret the answers and apply safety rules.
+            val progress = answers.progress
+            val action = answers.nextAction?.takeIf { it in DecisionProtocol.ALL_ACTIONS }
+            val risk = answers.risk ?: DecisionProtocol.RISK_SAFE
+            val targetId = answers.target
+            val targetNode: UiNodeInfo? = if (targetId?.startsWith("n") == true) tree.nodes.firstOrNull { it.id == targetId } else null
+            val gridCell: GridSpec.Cell? = if (targetId?.startsWith("g") == true) grid.cell(targetId) else null
+            val targetRect: IntArray? = when {
+                targetNode != null -> intArrayOf(
+                    targetNode.bounds.left,
+                    targetNode.bounds.top,
+                    targetNode.bounds.right,
+                    targetNode.bounds.bottom
+                )
+                gridCell != null -> grid.pixelRect(targetId, answers.zoom, frame.width, frame.height)
+                else -> null
+            }
+            val targetX = (targetRect?.let { (it[0] + it[2]) / 2 } ?: (frame.width / 2)).coerceIn(2, frame.width - 3)
+            val targetY = (targetRect?.let { (it[1] + it[3]) / 2 } ?: (frame.height / 2)).coerceIn(2, frame.height - 3)
+
+            if (risk == DecisionProtocol.RISK_REFUSE) {
+                overlays.clearTarget()
+                SkyCore.update {
+                    it.copy(
+                        phase = AgentPhase.REFUSED,
+                        pending = null,
+                        statusLine = "إجراء محظور",
+                        noticeTitle = "إجراء محظور",
+                        noticeMessage = "طلب المساعد إجراءً لا يُسمح به تلقائياً (مثل إدخال كلمات المرور أو الرموز أو المدفوعات). لم أنفّذ أي شيء — أنجزه بنفسك.",
+                        errorMessage = null
+                    )
+                }
+                tts.speak(prefs, "لا أستطيع تنفيذ هذا الإجراء")
+                openPanel("attention")
+                return
+            }
+            if (progress == DecisionProtocol.PROGRESS_GOAL_REACHED) {
+                overlays.clearTarget()
+                completeTask("تمت المهمة", "أنجزت ما طلبته خلال $step خطوة.")
+                return
+            }
+            if (progress == DecisionProtocol.PROGRESS_BLOCKED ||
+                progress == DecisionProtocol.PROGRESS_CANNOT ||
+                action == DecisionProtocol.ACTION_ASK_USER
+            ) {
+                overlays.clearTarget()
+                val cannot = progress == DecisionProtocol.PROGRESS_CANNOT
+                waitForUser(
+                    title = if (cannot) "لا أستطيع إكمال المهمة" else "أحتاج مساعدتك",
+                    message = if (cannot) {
+                        "لا يمكن تنفيذ هذا الطلب على الجهاز (قد يكون غير ممكن أو غير مسموح). يمكنك توضيح طلبك أو إيقاف المهمة."
+                    } else {
+                        "توقفت لأن الخطوة التالية تحتاجك: تسجيل دخول، رمز تحقق، CAPTCHA، معلومات ناقصة، أو اختيار غير واضح. أكمل الخطوة على الشاشة أو اكتب توجيهاً ثم اضغط «متابعة»."
+                    },
+                    speak = if (cannot) "لا أستطيع إكمال المهمة" else "أحتاج مساعدتك لإكمال المهمة"
+                )
+                advice = "The user may have completed the blocked step manually or added guidance. Re-evaluate the goal from the current screen."
+                continue
+            }
+            if (action == DecisionProtocol.ACTION_DONE) {
+                overlays.clearTarget()
+                completeTask("انتهت المهمة", "يرى المساعد أنه لا توجد خطوة تالية مناسبة.")
+                return
+            }
+            if (action == null) {
+                invalidResponses++
+                val rec = StepRecord(
+                    index = step,
+                    actionCode = "invalid",
+                    label = "قرار غير مفهوم",
+                    detail = "-",
+                    outcome = "لم يُنفَّذ",
+                    apiMs = apiMs,
+                    totalMs = SystemClock.elapsedRealtime() - totalStart
+                )
+                SkyCore.update { it.copy(steps = (it.steps + rec).takeLast(80)) }
+                advice = "Your previous response did not contain a valid next_action key. Pick exactly one key from the next_action criteria."
+                if (invalidResponses >= 3) {
+                    failTask("رد غير متوقع من Gemini", "لم يصل قرار صالح من خدمة Gemini Decisions. تحقق من اسم النموذج في الإعدادات ثم أعد المحاولة.")
+                    return
+                }
+                continue
+            }
+            invalidResponses = 0
+
+            val needsTarget = action == DecisionProtocol.ACTION_TAP ||
+                action == DecisionProtocol.ACTION_LONG_PRESS ||
+                action == DecisionProtocol.ACTION_TYPE_TEXT
+            val hasTarget = targetNode != null || gridCell != null
+            if (needsTarget && !hasTarget) {
+                val rec = StepRecord(
+                    index = step,
+                    actionCode = action,
+                    label = RiskHeuristics.actionLabel(action),
+                    detail = targetId ?: "-",
+                    outcome = "هدف غير صالح — لم يُنفَّذ",
+                    apiMs = apiMs,
+                    totalMs = SystemClock.elapsedRealtime() - totalStart
+                )
+                SkyCore.update { it.copy(steps = (it.steps + rec).takeLast(80)) }
+                advice = "The previous target '${targetId ?: "(missing)"}' was not a valid target key. Choose an exact target from the current screen (an n... node or a g... grid cell with target_zoom when applicable)."
+                continue
+            }
+
+            val targetDetail: String = when {
+                targetNode != null -> "${targetNode.id} \"${targetNode.displayLabel().replace('"', '\'')}\""
+                gridCell != null -> "${gridCell.id}/${answers.zoom?.takeIf { it in GridSpec.ZOOM_IDS } ?: "mc"}"
+                else -> "-"
+            }
+
+            // 4a. Typing: ask the Scribe text model for the exact string.
+            var typedText: String? = null
+            var scribeExplanation = ""
+            if (action == DecisionProtocol.ACTION_TYPE_TEXT) {
+                val editableNode = if (targetNode?.editable == true) targetNode else executor.nearestEditable(tree.nodes, targetX, targetY)
+                val secret = targetNode?.password == true || editableNode?.password == true ||
+                    RiskHeuristics.isSecretField(
+                        targetNode?.label, targetNode?.viewId, targetNode?.textValue,
+                        editableNode?.label, editableNode?.viewId, editableNode?.textValue
+                    )
+                if (secret) {
+                    overlays.clearTarget()
+                    waitForUser(
+                        title = "حقل محمي",
+                        message = "لا يمكنني الكتابة في حقول كلمات المرور أو الرموز السرية أو أرقام البطاقات. أدخل النص بنفسك ثم اضغط «متابعة».",
+                        speak = "أدخل النص بنفسك من فضلك"
+                    )
+                    advice = "The user was asked to fill a protected field manually. Check the screen again."
+                    continue
+                }
+                SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أجهّز النص للكتابة…", step = step) }
+                val prompt = ScribePrompt.build(
+                    goal = goal,
+                    guidance = SkyCore.state.value.guidance,
+                    appLabel = tree.appLabel,
+                    focusedFieldText = tree.focusedFieldText,
+                    visibleTexts = tree.visibleTexts,
+                    historyLines = SkyCore.state.value.steps.takeLast(8).map { RiskHeuristics.formatHistory(it) }
+                )
+                var scribeError: SkyApiException? = null
+                val scribeResult: ScribeResult? = try {
+                    scribeClient.composeText(apiKey, prefs.textModel, prompt)
+                } catch (e: SkyApiException) {
+                    scribeError = e
+                    null
+                }
+                currentCoroutineContext().ensureActive()
+                var resolved: ScribeResult? = scribeResult
+                if (resolved == null) {
+                    val fallback = ScribePrompt.literalFallback(goal)
+                    if (fallback != null) {
+                        resolved = ScribeResult(fallback, "كتابة النص المقتبس من طلبك")
+                    } else {
+                        failTask(
+                            "تعذّر تجهيز النص",
+                            scribeError?.friendly ?: "لم يستجب نموذج الكتابة (${prefs.textModel}). تحقق من اسم النموذج في الإعدادات أو أعد المحاولة."
+                        )
+                        return
+                    }
+                }
+                val finalScribe = resolved!!
+                val composed = finalScribe.text.trim()
+                if (composed.isEmpty()) {
+                    overlays.clearTarget()
+                    waitForUser(
+                        title = "يتطلب إدخالاً يدوياً",
+                        message = finalScribe.explanation.ifBlank { "هذا الحقل يحتاج نصاً يجب أن تدخله بنفسك (مثل كلمة مرور أو رمز تحقق). أدخله ثم اضغط «متابعة»." },
+                        speak = "أحتاجك لإدخال النص بنفسك"
+                    )
+                    advice = "The user was asked to type the sensitive text manually. Check the screen again."
+                    continue
+                }
+                typedText = if (composed.length > 2000) composed.take(2000) else composed
+                scribeExplanation = finalScribe.explanation.ifBlank { "كتابة النص" }
+            }
+
+            // 4b. Resolve the target app for open_app.
+            var openAppLabel: String? = null
+            var openAppPkg: String? = null
+            if (action == DecisionProtocol.ACTION_OPEN_APP) {
+                val app = appRegistry.appOptions().firstOrNull { it.id == answers.appChoice }
+                if (app == null) {
+                    val rec = StepRecord(
+                        index = step,
+                        actionCode = action,
+                        label = RiskHeuristics.actionLabel(action),
+                        detail = answers.appChoice ?: "-",
+                        outcome = "تطبيق غير معروف — لم يُنفَّذ",
+                        apiMs = apiMs,
+                        totalMs = SystemClock.elapsedRealtime() - totalStart
+                    )
+                    SkyCore.update { it.copy(steps = (it.steps + rec).takeLast(80)) }
+                    advice = "app_choice did not match a listed app. Choose an app option key from app_choice or pick a different action."
+                    continue
+                }
+                openAppLabel = app.label
+                openAppPkg = app.packageName
+            }
+
+            // 4d. Confirmation gate.
+            val riskConfirm = risk == DecisionProtocol.RISK_CONFIRM
+            val sensitiveTarget = (action == DecisionProtocol.ACTION_TAP || action == DecisionProtocol.ACTION_LONG_PRESS) &&
+                RiskHeuristics.isSensitiveTarget(targetNode?.label, targetNode?.viewId, targetNode?.textValue)
+            val needConfirm = prefs.reviewEveryStep || (prefs.confirmSensitive && (riskConfirm || sensitiveTarget))
+            if (needConfirm) {
+                val reasonKey = when {
+                    prefs.reviewEveryStep -> "every_step"
+                    riskConfirm -> "risk"
+                    else -> "sensitive_target"
+                }
+                val targetName = targetNode?.displayLabel()?.takeIf { it.isNotBlank() && !it.equals("text field", ignoreCase = true) }
+                val summary = buildString {
+                    append(RiskHeuristics.actionLabel(action))
+                    when {
+                        openAppLabel != null -> append(" تطبيق «$openAppLabel»")
+                        targetName != null -> append(" على «$targetName»")
+                        gridCell != null -> append(" عند الموضع المحدد")
+                    }
+                }
+                val detail = buildString {
+                    append(
+                        when (reasonKey) {
+                            "every_step" -> "راجعتك في كل خطوة حسب إعداداتك."
+                            "risk" -> "يرى المساعد أن هذا الإجراء قد يكون له أثر خارجي أو غير قابل للتراجع (إرسال، حذف، شراء، مشاركة، تغيير إعدادات...)."
+                            else -> "العنصر المستهدف يبدو حساساً (إرسال / حذف / دفع / خروج...)."
+                        }
+                    )
+                    if (typedText != null) {
+                        append("\nالنص المطلوب كتابته:\n«${RiskHeuristics.preview(typedText.orEmpty())}»")
+                    }
+                }
+                SkyCore.update {
+                    it.copy(
+                        phase = AgentPhase.WAITING_CONFIRM,
+                        statusLine = "بانتظار تأكيدك",
+                        step = step,
+                        lastLatencyMs = apiMs,
+                        pending = PendingConfirmation(
+                            summary = summary,
+                            detail = detail,
+                            targetLabel = targetName.orEmpty(),
+                            typedText = typedText,
+                            everyStep = reasonKey == "every_step",
+                            risk = risk
+                        )
+                    )
+                }
+                if (targetRect != null && action != DecisionProtocol.ACTION_OPEN_APP) {
+                    overlays.moveCursorTo(targetX, targetY, prefs.cursorDurationMs.toLong(), targetRect, RiskHeuristics.actionLabel(action))
+                }
+                tts.speak(prefs, "أحتاج تأكيدك قبل المتابعة")
+                openPanel("confirm")
+                val gate = CompletableDeferred<Boolean>()
+                confirmDeferred = gate
+                val allowed = try {
+                    gate.await()
+                } finally {
+                    if (confirmDeferred === gate) confirmDeferred = null
+                }
+                currentCoroutineContext().ensureActive()
+                SkyCore.update { it.copy(pending = null) }
+                overlays.clearTarget()
+                if (!allowed) {
+                    SkyCore.update {
+                        it.copy(
+                            phase = AgentPhase.CANCELLED,
+                            statusLine = "أُلغي الإجراء",
+                            noticeTitle = "أُلغي الإجراء",
+                            noticeMessage = "لم أنفّذ «$summary» بناءً على قرارك. لم يتغيّر شيء على الشاشة."
+                        )
+                    }
+                    tts.speak(prefs, "حسناً، ألغيت الإجراء")
+                    return
+                }
+                awaitPanelClosed(850L)
+                awaitPauseIfNeeded()
+            } else {
+                SkyCore.update { it.copy(pending = null) }
+            }
+
+            // 5. Execute the action with visible cursor feedback.
+            SkyCore.update {
+                it.copy(
+                    phase = AgentPhase.ACTING,
+                    statusLine = "أنفّذ: ${RiskHeuristics.actionLabel(action)}",
+                    step = step
+                )
+            }
+            val cursorMs = (if (fastest) minOf(prefs.cursorDurationMs, 120) else prefs.cursorDurationMs).toLong()
+            var ok = true
+            var failure: String? = null
+            var extraDelay = 0L
+            var detailForStep = targetDetail
+            val settleBase = if (fastest) 330L else 520L
+
+            when (action) {
+                DecisionProtocol.ACTION_TAP -> {
+                    overlays.moveCursorTo(targetX, targetY, cursorMs, targetRect, RiskHeuristics.actionLabel(action))
+                    delay(cursorMs + 25L)
+                    overlays.ripple(targetX, targetY, EffectCanvasView.COLOR_CYAN)
+                    ok = withPassThrough {
+                        if (targetNode != null) executor.clickNode(targetNode) else executor.tapPoint(targetX, targetY)
+                    }
+                    if (!ok) failure = "تعذّر النقر على العنصر"
+                }
+                DecisionProtocol.ACTION_LONG_PRESS -> {
+                    overlays.moveCursorTo(targetX, targetY, cursorMs, targetRect, RiskHeuristics.actionLabel(action))
+                    delay(cursorMs + 25L)
+                    overlays.ripple(targetX, targetY, EffectCanvasView.COLOR_AMBER)
+                    ok = withPassThrough {
+                        if (targetNode != null) executor.longClickNode(targetNode) else executor.longPressPoint(targetX, targetY)
+                    }
+                    if (!ok) failure = "تعذّر الضغط المطوّل على العنصر"
+                }
+                DecisionProtocol.ACTION_TYPE_TEXT -> {
+                    val textToType = typedText.orEmpty()
+                    val editableNode = if (targetNode?.editable == true) targetNode else executor.nearestEditable(tree.nodes, targetX, targetY)
+                    val cx = (editableNode?.centerX ?: targetX).coerceIn(2, frame.width - 3)
+                    val cy = (editableNode?.centerY ?: targetY).coerceIn(2, frame.height - 3)
+                    val rect = editableNode?.bounds?.let { intArrayOf(it.left, it.top, it.right, it.bottom) } ?: targetRect
+                    detailForStep = if (editableNode != null) {
+                        "${editableNode.id} \"${editableNode.displayLabel().replace('"', '\'')}\" ← «${RiskHeuristics.preview(textToType, 60)}»"
+                    } else {
+                        "$targetDetail ← «${RiskHeuristics.preview(textToType, 60)}»"
+                    }
+                    overlays.moveCursorTo(cx, cy, cursorMs, rect, "كتابة: $scribeExplanation")
+                    delay(cursorMs + 25L)
+                    overlays.ripple(cx, cy, EffectCanvasView.COLOR_CYAN)
+                    overlays.showLabel("«${RiskHeuristics.preview(textToType)}»", cx, cy, 1500L)
+                    val outcome = withPassThrough {
+                        executor.inputText(targetNode, editableNode, cx, cy, textToType)
+                    }
+                    ok = outcome.success
+                    if (!ok) failure = outcome.failure ?: "تعذّرت الكتابة في الحقل"
+                    extraDelay = 140L
+                }
+                DecisionProtocol.ACTION_PRESS_ENTER -> {
+                    detailForStep = "-"
+                    overlays.showLabel("إدخال / إرسال ⏎", frame.width / 2, (frame.height * 0.6f).toInt().coerceAtLeast(140), 1100L)
+                    ok = executor.pressEnter()
+                    if (!ok) failure = "لم أجد زر الإدخال/الإرسال — جرّب النقر على زر الإرسال مباشرة"
+                    extraDelay = 160L
+                }
+                DecisionProtocol.ACTION_SCROLL_DOWN,
+                DecisionProtocol.ACTION_SCROLL_UP,
+                DecisionProtocol.ACTION_SCROLL_LEFT,
+                DecisionProtocol.ACTION_SCROLL_RIGHT -> {
+                    val horizontal = action == DecisionProtocol.ACTION_SCROLL_RIGHT || action == DecisionProtocol.ACTION_SCROLL_LEFT
+                    val screenW = frame.width
+                    val screenH = frame.height
+                    val margin = 26
+                    val span = if (horizontal) {
+                        (screenW * 0.28f).toInt().coerceIn(160, 520)
+                    } else {
+                        (screenH * 0.22f).toInt().coerceIn(200, 560)
+                    }
+                    var sx = targetX
+                    var sy = targetY
+                    var ex = targetX
+                    var ey = targetY
+                    when (action) {
+                        DecisionProtocol.ACTION_SCROLL_DOWN -> {
+                            // Swipe finger upward to reveal content further down.
+                            sx = targetX
+                            ex = targetX
+                            sy = (targetY + span / 2).coerceAtMost(screenH - margin)
+                            ey = (targetY - span / 2).coerceAtLeast(margin)
+                            if (sy - ey < span / 2) {
+                                sy = (screenH * 0.72f).toInt()
+                                ey = (screenH * 0.30f).toInt()
+                            }
+                        }
+                        DecisionProtocol.ACTION_SCROLL_UP -> {
+                            sx = targetX
+                            ex = targetX
+                            sy = (targetY - span / 2).coerceAtLeast(margin)
+                            ey = (targetY + span / 2).coerceAtMost(screenH - margin)
+                            if (ey - sy < span / 2) {
+                                sy = (screenH * 0.30f).toInt()
+                                ey = (screenH * 0.72f).toInt()
+                            }
+                        }
+                        DecisionProtocol.ACTION_SCROLL_RIGHT -> {
+                            // Reveal content to the right: swipe finger leftward.
+                            sy = targetY
+                            ey = targetY
+                            sx = (targetX + span / 2).coerceAtMost(screenW - margin)
+                            ex = (targetX - span / 2).coerceAtLeast(margin)
+                            if (sx - ex < span / 2) {
+                                sx = (screenW * 0.76f).toInt()
+                                ex = (screenW * 0.26f).toInt()
+                            }
+                        }
+                        DecisionProtocol.ACTION_SCROLL_LEFT -> {
+                            sy = targetY
+                            ey = targetY
+                            sx = (targetX - span / 2).coerceAtLeast(margin)
+                            ex = (targetX + span / 2).coerceAtMost(screenW - margin)
+                            if (ex - sx < span / 2) {
+                                sx = (screenW * 0.26f).toInt()
+                                ex = (screenW * 0.76f).toInt()
+                            }
+                        }
+                    }
+                    overlays.showLabel(RiskHeuristics.actionLabel(action), targetX, targetY, 900L)
+                    val dur = if (fastest) 170L else 250L
+                    ok = withPassThrough { executor.swipe(sx, sy, ex, ey, dur) }
+                    if (!ok) failure = "تعذّر تنفيذ التمرير"
+                    extraDelay = if (fastest) 70L else 120L
+                }
+                DecisionProtocol.ACTION_BACK -> {
+                    detailForStep = "-"
+                    overlays.showLabel("رجوع", frame.width / 2, (frame.height - 170).coerceAtLeast(140), 850L)
+                    ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    if (!ok) failure = "تعذّر تنفيذ زر الرجوع"
+                    extraDelay = 130L
+                }
+                DecisionProtocol.ACTION_HOME -> {
+                    detailForStep = "-"
+                    ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    if (!ok) failure = "تعذّر الانتقال للشاشة الرئيسية"
+                    extraDelay = 200L
+                }
+                DecisionProtocol.ACTION_RECENTS -> {
+                    detailForStep = "-"
+                    ok = executor.globalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                    if (!ok) failure = "تعذّر فتح قائمة التطبيقات الأخيرة"
+                    extraDelay = 200L
+                }
+                DecisionProtocol.ACTION_OPEN_APP -> {
+                    val pkg = openAppPkg
+                    detailForStep = openAppLabel?.let { "$it ($pkg)" } ?: "-"
+                    overlays.showLabel("فتح ${openAppLabel ?: "التطبيق"}", frame.width / 2, (frame.height * 0.5f).toInt(), 1400L)
+                    ok = pkg != null && appRegistry.launch(pkg)
+                    if (!ok) failure = "تعذّر فتح التطبيق المحدد"
+                    extraDelay = if (fastest) 500L else 750L
+                }
+                DecisionProtocol.ACTION_WAIT -> {
+                    detailForStep = "-"
+                    overlays.showLabel("انتظار…", frame.width / 2, (frame.height * 0.5f).toInt(), 1000L)
+                    ok = true
+                    extraDelay = if (fastest) 150L else 250L
+                }
+                else -> {
+                    ok = false
+                    failure = "إجراء غير مدعوم"
+                }
+            }
+
+            // 6. Record the step and settle before the next screenshot.
+            val totalMs = SystemClock.elapsedRealtime() - totalStart
+            val rec = StepRecord(
+                index = step,
+                actionCode = action,
+                label = RiskHeuristics.actionLabel(action),
+                detail = detailForStep,
+                outcome = if (ok) "تم" else (failure ?: "فشل"),
+                changed = null,
+                apiMs = apiMs,
+                totalMs = totalMs
+            )
+            SkyCore.update { st -> st.copy(steps = (st.steps + rec).takeLast(80)) }
+            advice = if (!ok) {
+                "The previous action failed: ${failure ?: "unknown failure"}. Inspect the screen and choose a different approach (tap the field or button directly, close the keyboard, or ask the user)."
+            } else {
+                when (action) {
+                    DecisionProtocol.ACTION_OPEN_APP -> "Verify that the intended app actually opened. If a chooser or another screen appeared, adapt."
+                    DecisionProtocol.ACTION_BACK, DecisionProtocol.ACTION_HOME -> "The screen probably changed to a previous/home screen. Re-orient yourself before acting."
+                    else -> null
+                }
+            }
+            val actionKey = "$action|${answers.target ?: "-"}|${typedText?.hashCode() ?: 0}"
+            if (actionKey == lastActionKey) repeatCount++ else {
+                repeatCount = 0
+                lastActionKey = actionKey
+            }
+            if (repeatCount >= 1) {
+                advice = "You already repeated the exact same action on the same target ${repeatCount + 1} times. If nothing changes, pick a genuinely different action or target, scroll, press Back, or ask the user."
+            }
+            delay(settleBase + extraDelay)
+        }
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    private suspend fun captureForDecision(fastest: Boolean): CaptureResult {
+        var last: CaptureResult? = null
+        for (attempt in 0 until 5) {
+            val res = frameGrabber.capture(
+                fastest = fastest,
+                beforeShot = {
+                    overlays.setCaptureHidden(true)
+                    delay(if (fastest) 34L else 42L)
+                },
+                afterShot = { overlays.setCaptureHidden(false) }
+            )
+            last = res
+            if (res is CaptureResult.Success) {
+                if (res.frame.tree.packageName != service.packageName) return res
+                // SkyDroid's own UI is still in front (panel closing, home screen not yet left…).
+                delay(300L)
+            } else {
+                return res
+            }
+        }
+        return last ?: CaptureResult.Failure(secure = false, code = -1)
+    }
+
+    private suspend fun awaitPauseIfNeeded() {
+        if (!pauseRequested) return
+        val gate = CompletableDeferred<Unit>()
+        pauseDeferred = gate
+        overlays.clearTarget()
+        SkyCore.update { it.copy(phase = AgentPhase.PAUSED, statusLine = "متوقف مؤقتاً — اضغط متابعة") }
+        try {
+            gate.await()
+        } finally {
+            if (pauseDeferred === gate) pauseDeferred = null
+        }
+        currentCoroutineContext().ensureActive()
+        SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أستأنف العمل…") }
+    }
+
+    private suspend fun awaitPanelClosed(timeoutMs: Long) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SkyCore.panelVisible.value && SystemClock.uptimeMillis() < deadline) delay(30L)
+        if (SystemClock.uptimeMillis() < deadline) delay(90L)
+    }
+
+    private suspend fun waitForUser(title: String, message: String, speak: String): String? {
+        overlays.clearTarget()
+        SkyCore.update {
+            it.copy(
+                phase = AgentPhase.WAITING_USER,
+                statusLine = title,
+                noticeTitle = title,
+                noticeMessage = message,
+                pending = null,
+                errorMessage = null
+            )
+        }
+        tts.speak(prefs, speak)
+        openPanel("attention")
+        val gate = CompletableDeferred<String?>()
+        userDeferred = gate
+        val reply = try {
+            gate.await()
+        } finally {
+            if (userDeferred === gate) userDeferred = null
+        }
+        currentCoroutineContext().ensureActive()
+        SkyCore.update {
+            it.copy(
+                noticeTitle = null,
+                noticeMessage = null,
+                errorMessage = null,
+                phase = AgentPhase.THINKING,
+                statusLine = "أستأنف العمل…"
+            )
+        }
+        awaitPanelClosed(850L)
+        return reply
+    }
+
+    private fun completeTask(title: String, message: String) {
+        overlays.clearTarget()
+        SkyCore.update {
+            it.copy(
+                phase = AgentPhase.COMPLETED,
+                pending = null,
+                statusLine = title,
+                noticeTitle = title,
+                noticeMessage = message,
+                errorMessage = null
+            )
+        }
+        tts.speak(prefs, "تمت المهمة بنجاح")
+    }
+
+    private fun failTask(title: String, message: String) {
+        overlays.clearTarget()
+        SkyCore.update {
+            it.copy(
+                phase = AgentPhase.ERROR,
+                pending = null,
+                statusLine = title,
+                noticeTitle = title,
+                noticeMessage = message,
+                errorMessage = message
+            )
+        }
+        tts.speak(prefs, "حدث خطأ")
+        openPanel("attention")
+    }
+
+    private suspend fun <T> withPassThrough(block: suspend () -> T): T {
+        overlays.setActionPassThrough(true)
+        delay(22L)
+        return try {
+            block()
+        } finally {
+            overlays.setActionPassThrough(false)
+        }
+    }
+
+    private fun buildAdvice(base: String?, noChangeStreak: Int, repeatCount: Int): String? {
+        val parts = ArrayList<String>(3)
+        if (!base.isNullOrBlank()) parts.add(base)
+        if (noChangeStreak >= 2) {
+            parts.add("The last $noChangeStreak action(s) produced no visible change. Do not repeat the same action; try a different target, scroll, press Back, or ask the user.")
+        }
+        if (repeatCount >= 1) {
+            parts.add("The same action was just repeated. Prefer a different action or target.")
+        }
+        return parts.joinToString(" ").ifBlank { null }
+    }
+}

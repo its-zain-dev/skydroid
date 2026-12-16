@@ -1,0 +1,74 @@
+package com.itszain.skydroid.core
+
+enum class AgentPhase {
+    IDLE,
+    THINKING,
+    ACTING,
+    WAITING_CONFIRM,
+    PAUSED,
+    WAITING_USER,
+    COMPLETED,
+    ERROR,
+    CANCELLED,
+    REFUSED;
+
+    val isActive: Boolean
+        get() = this == THINKING || this == ACTING || this == WAITING_CONFIRM || this == PAUSED || this == WAITING_USER
+
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == ERROR || this == CANCELLED || this == REFUSED
+}
+
+data class StepRecord(
+    val index: Int,
+    val actionCode: String,
+    val label: String,
+    val detail: String? = null,
+    val outcome: String = "تم",
+    val changed: Boolean? = null,
+    val apiMs: Long = 0L,
+    val totalMs: Long = 0L
+)
+
+data class PendingConfirmation(
+    val summary: String,
+    val detail: String,
+    val targetLabel: String = "",
+    val typedText: String? = null,
+    val everyStep: Boolean = false,
+    val risk: String = "confirm"
+)
+
+data class AgentUiState(
+    val phase: AgentPhase = AgentPhase.IDLE,
+    val goal: String = "",
+    val guidance: String = "",
+    val step: Int = 0,
+    val maxSteps: Int = 25,
+    val statusLine: String = "جاهز",
+    val lastLatencyMs: Long? = null,
+    val decisionModel: String = Prefs.MODEL_DECISION_2,
+    val speedMode: String = Prefs.SPEED_DEFAULT,
+    val steps: List<StepRecord> = emptyList(),
+    val pending: PendingConfirmation? = null,
+    val noticeTitle: String? = null,
+    val noticeMessage: String? = null,
+    val errorMessage: String? = null,
+    val startedAtMs: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val noChangeStreak: Int = 0
+)
+
+interface SkyController {
+    fun startTask(goal: String, initialDelayMs: Long = 650L)
+    fun stopTask(userMessage: String = "تم إيقاف المهمة")
+    fun togglePause()
+    fun addGuidance(text: String)
+    fun confirmPending(allow: Boolean)
+    fun continueAfterUser(reply: String? = null)
+    fun retry()
+    fun dismissResult()
+    fun openPanel(mode: String = "panel")
+    fun onPanelVisibilityChanged(visible: Boolean)
+    fun onPanelDestroyed()
+}

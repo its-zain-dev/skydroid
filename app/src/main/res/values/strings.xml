@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyDroid</string>
+    <string name="accessibility_service_label">SkyDroid — التحكم بالجهاز</string>
+    <string name="accessibility_service_description">تسمح SkyDroid بقراءة الشاشة، النقر، الكتابة، التمرير وفتح التطبيقات لتنفيذ أوامرك عبر Gemini Decisions. لا يتم تنفيذ أي إجراء حساس إلا بموافقتك.</string>
+</resources>
