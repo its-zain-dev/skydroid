@@ -2,6 +2,7 @@ package com.itszain.skydroid.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -51,6 +52,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,6 +82,7 @@ import androidx.core.content.ContextCompat
 import com.itszain.skydroid.core.AgentPhase
 import com.itszain.skydroid.core.AgentUiState
 import com.itszain.skydroid.core.PendingConfirmation
+import com.itszain.skydroid.core.SkyCore
 import com.itszain.skydroid.core.StepRecord
 import kotlinx.coroutines.delay
 
@@ -97,7 +100,7 @@ fun phaseColor(phase: AgentPhase): Color = when (phase) {
 
 fun phaseLabel(phase: AgentPhase): String = when (phase) {
     AgentPhase.IDLE -> "جاهز"
-    AgentPhase.THINKING -> "يفكّر"
+    AgentPhase.THINKING -> "يستجيب"
     AgentPhase.ACTING -> "ينفّذ"
     AgentPhase.WAITING_CONFIRM -> "بانتظار التأكيد"
     AgentPhase.PAUSED -> "متوقف مؤقتاً"
@@ -583,6 +586,7 @@ fun CommandComposer(
     errorMessage: String? = null
 ) {
     val context = LocalContext.current
+    val voiceState by SkyCore.voice.collectAsState()
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
@@ -590,16 +594,27 @@ fun CommandComposer(
             runCatching { focusRequester.requestFocus() }
         }
     }
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) voice.start() else voice.fail("إذن الميكروفون مطلوب للأوامر الصوتية.")
+    val micPermissions = remember {
+        if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            arrayOf(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result[Manifest.permission.RECORD_AUDIO] == true) {
+            voice.start()
+        } else {
+            voice.fail("إذن الميكروفون مطلوب للأوامر الصوتية.")
+        }
     }
     val onMicClick: () -> Unit = {
-        if (voice.listening) {
+        if (voiceState.listening) {
             voice.stop()
         } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             voice.start()
         } else {
-            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            permissionLauncher.launch(micPermissions)
         }
     }
 
@@ -628,14 +643,14 @@ fun CommandComposer(
                         .background(Color(0x99070C1A))
                         .border(
                             1.dp,
-                            if (voice.listening) SkyColors.Cyan else SkyColors.Border,
+                            if (voiceState.listening) SkyColors.Cyan else SkyColors.Border,
                             RoundedCornerShape(18.dp)
                         )
                         .padding(14.dp)
                 ) {
                     if (draft.isEmpty()) {
                         Text(
-                            text = "ماذا تريد أن تفعل؟ مثال: افتح الإعدادات وفعّل الوضع الداكن",
+                            text = "ماذا تريد أن تفعل؟ مثال: افتح تويتر وانشر تغريدة جديدة",
                             color = SkyColors.TextDim,
                             fontSize = 14.sp,
                             lineHeight = 22.sp
@@ -646,7 +661,7 @@ fun CommandComposer(
             }
         )
 
-        if (voice.listening) {
+        if (voiceState.listening) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(top = 9.dp)
@@ -660,7 +675,7 @@ fun CommandComposer(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (voice.partial.isBlank()) "أستمع إليك… تحدّث الآن" else "أستمع: ${voice.partial}",
+                    text = if (voiceState.partial.isBlank()) "أستمع إليك… تحدّث الآن" else "أستمع: ${voiceState.partial}",
                     color = SkyColors.TextPri,
                     fontSize = 13.sp,
                     maxLines = 2,
@@ -668,12 +683,21 @@ fun CommandComposer(
                 )
             }
         }
+        if (voiceState.eagerActive) {
+            Text(
+                text = "⚡ بدأت التنفيذ قبل نهاية جملتك — أكمل، وسأضيف باقي الطلب.",
+                color = SkyColors.Green,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
+        }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
         ) {
-            val micBrush: Brush = if (voice.listening) {
+            val micBrush: Brush = if (voiceState.listening) {
                 Brush.linearGradient(listOf(SkyColors.Red, SkyColors.Amber))
             } else {
                 SkyGradientBrush
@@ -687,9 +711,9 @@ fun CommandComposer(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (voice.listening) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                    contentDescription = if (voice.listening) "إيقاف الاستماع" else "أمر صوتي",
-                    tint = if (voice.listening) Color.White else SkyColors.OnGradient,
+                    imageVector = if (voiceState.listening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = if (voiceState.listening) "إيقاف الاستماع" else "أمر صوتي",
+                    tint = if (voiceState.listening) Color.White else SkyColors.OnGradient,
                     modifier = Modifier.size(24.dp)
                 )
             }
@@ -704,23 +728,24 @@ fun CommandComposer(
             )
         }
 
-        val err = errorMessage ?: voice.error
+        val err = errorMessage ?: voiceState.error
         if (!err.isNullOrBlank()) {
             Spacer(Modifier.height(9.dp))
             Text(err, color = SkyColors.Red, fontSize = 12.5.sp, lineHeight = 18.sp)
-        } else if (!voice.listening) {
+        } else if (!voiceState.listening && !voiceState.eagerActive) {
             Spacer(Modifier.height(9.dp))
             Text(
-                text = "اضغط الميكروفون للتحدث بالعربية، أو اكتب طلبك مباشرة.",
+                text = "اضغط الميكروفون لبدء المحادثة الصوتية المستمرة — أبدأ التنفيذ فور وضوح أول أمر، حتى قبل أن تنهي جملتك.",
                 color = SkyColors.TextDim,
-                fontSize = 11.5.sp
+                fontSize = 11.5.sp,
+                lineHeight = 17.sp
             )
         }
 
-        if (showExamples && draft.isBlank() && !voice.listening) {
+        if (showExamples && draft.isBlank() && !voiceState.listening) {
             val examples = listOf(
                 "افتح الإعدادات وفعّل الوضع الداكن",
-                "ابحث في يوتيوب عن Gemini Decisions",
+                "افتح تويتر وانشر تغريدة جديدة",
                 "أرسل رسالة واتساب إلى سالم: سأتأخر قليلاً"
             )
             FlowRow(

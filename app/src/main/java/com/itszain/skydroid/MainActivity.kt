@@ -1,6 +1,8 @@
 package com.itszain.skydroid
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Bundle
@@ -51,7 +53,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.itszain.skydroid.api.DecisionClient
@@ -122,6 +124,13 @@ class MainActivity : ComponentActivity() {
         )
         prefs = Prefs(this)
         voice = VoiceBridge(this)
+        // Once the user has enabled the voice conversation, re-arm it whenever the app opens
+        // (the accessibility service is in the same process and may connect just after us).
+        if (prefs.voiceEnabled && prefs.handsFreeVoice && SkyCore.controller != null &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            voice.start()
+        }
         setContent {
             var refreshTick by remember { mutableStateOf(0) }
             var serviceEnabled by remember { mutableStateOf(Prefs.isAccessibilityServiceEnabled(this)) }
@@ -180,9 +189,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTask(goal: String) {
-        voice.stop()
         SkyCore.controller?.startTask(goal, initialDelayMs = 700L)
         // Let the agent work on the real app, not on SkyDroid's own home screen.
+        // The voice service keeps listening independently so the user can add guidance.
         moveTaskToBack(true)
     }
 }
@@ -202,6 +211,17 @@ private fun HomeScreen(
     val state by SkyCore.state.collectAsState()
     val serviceConnected by SkyCore.serviceConnected.collectAsState()
 
+    // Re-arm the always-on voice conversation as soon as the accessibility service connects,
+    // for users who already enabled it (prefs.voiceEnabled stays false until they start it once).
+    LaunchedEffect(serviceConnected) {
+        if (serviceConnected && prefs.voiceEnabled && prefs.handsFreeVoice &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+            !SkyCore.voice.value.listening
+        ) {
+            voice.start()
+        }
+    }
+
     var draft by rememberSaveable { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
 
@@ -219,7 +239,8 @@ private fun HomeScreen(
     var confirmSensitive by remember(refreshTick) { mutableStateOf(prefs.confirmSensitive) }
     var reviewEveryStep by remember(refreshTick) { mutableStateOf(prefs.reviewEveryStep) }
     var voiceReplies by remember(refreshTick) { mutableStateOf(prefs.voiceReplies) }
-    var autoSendVoice by remember(refreshTick) { mutableStateOf(prefs.autoSendVoice) }
+    var handsFreeVoice by remember(refreshTick) { mutableStateOf(prefs.handsFreeVoice) }
+    var eagerVoice by remember(refreshTick) { mutableStateOf(prefs.eagerVoice) }
     var showBubble by remember(refreshTick) { mutableStateOf(prefs.showBubble) }
     var patientMode by remember(refreshTick) { mutableStateOf(prefs.patientMode) }
 
@@ -237,17 +258,9 @@ private fun HomeScreen(
             }
             else -> {
                 localError = null
-                voice.stop()
                 draft = ""
                 onStartTask(goal)
             }
-        }
-    }
-
-    SideEffect {
-        voice.onFinalText = { text ->
-            draft = text
-            if (prefs.autoSendVoice && text.isNotBlank()) submit(text)
         }
     }
 
@@ -716,7 +729,7 @@ private fun HomeScreen(
                 )
                 SettingSwitchRow(
                     title = "ردود صوتية",
-                    subtitle = "ينطق SkyDroid ملاحظات قصيرة عند البدء والتوقف والانتهاء.",
+                    subtitle = "ينطق SkyDroid ملاحظات قصيرة عند التوقف والانتهاء وطلب المساعدة (ويمكنك مقاطعته بالكلام).",
                     checked = voiceReplies,
                     onCheckedChange = {
                         voiceReplies = it
@@ -724,12 +737,26 @@ private fun HomeScreen(
                     }
                 )
                 SettingSwitchRow(
-                    title = "إرسال الأوامر الصوتية تلقائياً",
-                    subtitle = "ابدأ المهمة مباشرة بعد التعرف على كلامك.",
-                    checked = autoSendVoice,
+                    title = "المحادثة الصوتية المستمرة",
+                    subtitle = "بعد أول ضغطة على الميكروفون يبقى الاستماع فعّالاً بين المهام؛ أكمل كلامك أو قاطعني في أي وقت. أوقفه من زر الميكروفون.",
+                    checked = handsFreeVoice,
                     onCheckedChange = {
-                        autoSendVoice = it
-                        prefs.autoSendVoice = it
+                        handsFreeVoice = it
+                        prefs.handsFreeVoice = it
+                        if (!it) {
+                            voice.stop()
+                        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            voice.start()
+                        }
+                    }
+                )
+                SettingSwitchRow(
+                    title = "ابدأ قبل نهاية الجملة",
+                    subtitle = "مثل Freefall: بمجرد وضوح «افتح تويتر» يفتح التطبيق فوراً أثناء تحدثك، ثم يكمل بباقي الجملة كتوجيه.",
+                    checked = eagerVoice,
+                    onCheckedChange = {
+                        eagerVoice = it
+                        prefs.eagerVoice = it
                     }
                 )
                 SettingSwitchRow(

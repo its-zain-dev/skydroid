@@ -1,43 +1,51 @@
 package com.itszain.skydroid.ui
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import androidx.activity.ComponentActivity
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import com.itszain.skydroid.core.Prefs
+import com.itszain.skydroid.core.SkyCore
+import com.itszain.skydroid.service.VoiceService
 
 /**
  * Thin wrapper around Android's SpeechRecognizer (Arabic first, partial results on).
- * Must be created and driven from the main thread.
+ * Used by the foreground [VoiceService] so the conversation keeps listening while the
+ * user is in other apps. Must be created and driven from the main thread.
  */
 class VoiceInput(
-    private val activity: ComponentActivity,
+    private val context: Context,
     private val listener: Listener
 ) : RecognitionListener {
 
     interface Listener {
         fun onListeningChanged(listening: Boolean)
+        fun onSpeechStarted()
         fun onPartial(text: String)
         fun onResult(text: String)
-        fun onVoiceError(message: String)
+        fun onVoiceError(message: String, transient: Boolean)
     }
 
     private var recognizer: SpeechRecognizer? = null
     private var active = false
+    private var destroyed = false
+    private var ignoreClientError = false
 
     fun isAvailable(): Boolean = try {
-        SpeechRecognizer.isRecognitionAvailable(activity)
+        SpeechRecognizer.isRecognitionAvailable(context)
     } catch (_: Throwable) {
         false
     }
 
     fun start() {
         cancelInternal()
-        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(activity).also {
+        destroyed = false
+        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
             it.setRecognitionListener(this)
             recognizer = it
         }
@@ -47,12 +55,18 @@ class VoiceInput(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-SA")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         }
         active = true
-        r.startListening(intent)
-        listener.onListeningChanged(true)
+        try {
+            r.startListening(intent)
+            listener.onListeningChanged(true)
+        } catch (_: Throwable) {
+            active = false
+            listener.onListeningChanged(false)
+            listener.onVoiceError("تعذّر بدء الاستماع للميكروفون.", true)
+        }
     }
 
     fun stop() {
@@ -65,6 +79,8 @@ class VoiceInput(
     }
 
     fun destroy() {
+        destroyed = true
+        ignoreClientError = false
         cancelInternal()
         try {
             recognizer?.destroy()
@@ -77,6 +93,9 @@ class VoiceInput(
     private fun cancelInternal() {
         if (active) {
             active = false
+            // cancel() may deliver a late ERROR_CLIENT; ignore it unless a fresh session
+            // has already reported ready.
+            ignoreClientError = true
             try {
                 recognizer?.cancel()
             } catch (_: Throwable) {
@@ -86,13 +105,20 @@ class VoiceInput(
         }
     }
 
-    override fun onReadyForSpeech(params: Bundle?) = Unit
-    override fun onBeginningOfSpeech() = Unit
+    override fun onReadyForSpeech(params: Bundle?) {
+        ignoreClientError = false
+    }
+
+    override fun onBeginningOfSpeech() {
+        if (destroyed) return
+        listener.onSpeechStarted()
+    }
     override fun onRmsChanged(rmsdB: Float) = Unit
     override fun onBufferReceived(buffer: ByteArray?) = Unit
     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
     override fun onEndOfSpeech() {
+        if (destroyed) return
         if (active) {
             active = false
             listener.onListeningChanged(false)
@@ -100,24 +126,34 @@ class VoiceInput(
     }
 
     override fun onError(error: Int) {
+        if (destroyed) return
+        if (error == SpeechRecognizer.ERROR_CLIENT && ignoreClientError) {
+            ignoreClientError = false
+            return
+        }
+        val wasActive = active
         active = false
-        listener.onListeningChanged(false)
-        listener.onVoiceError(mapError(error))
+        if (wasActive) listener.onListeningChanged(false)
+        val transient = error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+        listener.onVoiceError(mapError(error), transient)
     }
 
     override fun onResults(results: Bundle?) {
+        if (destroyed) return
+        val wasActive = active
         active = false
-        listener.onListeningChanged(false)
+        if (wasActive) listener.onListeningChanged(false)
         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.trim().orEmpty()
         if (text.isNotEmpty()) {
             listener.onResult(text)
         } else {
-            listener.onVoiceError("لم أفهم الكلام، حاول مرة أخرى.")
+            listener.onVoiceError("لم أفهم الكلام، حاول مرة أخرى.", true)
         }
     }
 
     override fun onPartialResults(partialResults: Bundle?) {
+        if (destroyed) return
         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.trim().orEmpty()
         if (text.isNotEmpty()) listener.onPartial(text)
@@ -140,68 +176,47 @@ class VoiceInput(
     }
 }
 
-/** Compose-friendly state holder bridging SpeechRecognizer callbacks to the UI. */
-class VoiceBridge(private val activity: ComponentActivity) : VoiceInput.Listener {
-    var listening by mutableStateOf(false)
-        private set
-    var partial by mutableStateOf("")
-        private set
-    var error by mutableStateOf<String?>(null)
-        private set
+/**
+ * Compose-facing commands for the always-on voice conversation. The actual recognizer and
+ * its live state live in [VoiceService] / [SkyCore.voice], so the conversation survives
+ * switching apps and closing the panel.
+ */
+class VoiceBridge(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = Prefs(appContext)
 
-    /** Invoked on the main thread with the final recognized text. */
-    var onFinalText: (String) -> Unit = {}
-
-    private val input = VoiceInput(activity, this)
-
-    fun isAvailable(): Boolean = input.isAvailable()
+    fun isAvailable(): Boolean = try {
+        SpeechRecognizer.isRecognitionAvailable(appContext)
+    } catch (_: Throwable) {
+        false
+    }
 
     fun start() {
-        error = null
-        partial = ""
-        if (!input.isAvailable()) {
-            error = "خدمة التعرف على الصوت غير متاحة على هذا الجهاز. استخدم الكتابة."
+        if (SkyCore.controller == null) {
+            fail("فعّل خدمة SkyDroid من إعدادات إمكانية الوصول أولاً.")
             return
         }
-        try {
-            input.start()
-        } catch (_: Throwable) {
-            listening = false
-            error = "تعذّر بدء الاستماع للميكروفون."
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            fail("إذن الميكروفون مطلوب للأوامر الصوتية.")
+            return
         }
+        if (!isAvailable()) {
+            fail("خدمة التعرف على الصوت غير متاحة على هذا الجهاز. استخدم الكتابة.")
+            return
+        }
+        prefs.voiceEnabled = true
+        VoiceService.start(appContext)
     }
 
     fun stop() {
-        input.stop()
+        prefs.voiceEnabled = false
+        VoiceService.stop(appContext)
     }
 
-    fun destroy() {
-        input.destroy()
-    }
+    /** The service owns the recognizer and survives the activity, so there is nothing to free here. */
+    fun destroy() = Unit
 
     fun fail(message: String) {
-        error = message
-    }
-
-    override fun onListeningChanged(listening: Boolean) {
-        this.listening = listening
-        if (listening) error = null
-    }
-
-    override fun onPartial(text: String) {
-        partial = text
-        error = null
-    }
-
-    override fun onResult(text: String) {
-        listening = false
-        partial = ""
-        onFinalText(text)
-    }
-
-    override fun onVoiceError(message: String) {
-        listening = false
-        partial = ""
-        error = message
+        SkyCore.updateVoice { it.copy(error = message) }
     }
 }

@@ -59,8 +59,22 @@ data class AgentUiState(
     val noChangeStreak: Int = 0
 )
 
+/** Live state of the always-on voice conversation, shared by the service and the UI. */
+data class VoiceUiState(
+    val listening: Boolean = false,
+    val partial: String = "",
+    val error: String? = null,
+    /** True while the agent is already executing the first clause of a sentence still being spoken. */
+    val eagerActive: Boolean = false,
+    val lastHeard: String = ""
+)
+
 interface SkyController {
-    fun startTask(goal: String, initialDelayMs: Long = 650L)
+    /**
+     * Starts a task. [eager] means the goal is only the first complete clause of a sentence
+     * the user is still speaking; the agent starts immediately and listens for the rest.
+     */
+    fun startTask(goal: String, initialDelayMs: Long = 650L, eager: Boolean = false)
     fun stopTask(userMessage: String = "تم إيقاف المهمة")
     fun togglePause()
     fun addGuidance(text: String)
@@ -71,4 +85,9 @@ interface SkyController {
     fun openPanel(mode: String = "panel")
     fun onPanelVisibilityChanged(visible: Boolean)
     fun onPanelDestroyed()
+
+    /** Called with the final transcript of a sentence whose first clause already started a task. */
+    fun finishEagerListening(finalText: String) {}
+    /** Stops any spoken reply immediately (barge-in). */
+    fun stopSpeaking() {}
 }

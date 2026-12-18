@@ -152,32 +152,39 @@ class ScribeClient {
         model: String,
         prompt: String
     ): ScribeResult = withContext(Dispatchers.IO) {
-        val primaryBody = buildJsonObject {
-            putJsonArray("contents") {
-                add(buildJsonObject {
-                    put("role", "user")
-                    putJsonArray("parts") { add(buildJsonObject { put("text", prompt) }) }
-                })
-            }
-            putJsonObject("generationConfig") {
-                put("responseMimeType", "application/json")
-                put("temperature", 0.25)
-                put("maxOutputTokens", 1024)
-            }
-        }.toString()
+        val thinking = GeminiThinking.configFor(model)
         var legacyError: SkyApiException? = null
+        var raw: String? = null
         try {
-            val raw = SkyHttp.postJson(
+            raw = SkyHttp.postJson(
                 "${SkyHttp.BASE_URL}/models/$model:generateContent",
                 apiKey,
-                primaryBody,
+                generateBody(prompt, thinking),
                 callTimeoutSeconds = 50
             )
-            val parsed = parseScribePayload(extractGenerateContentText(raw))
+        } catch (e: SkyApiException) {
+            if (e.statusCode == 400 && thinking != null) {
+                // Some model/endpoint combinations reject thinkingConfig. Retry once
+                // without it; the answer is still valid, only a little slower.
+                try {
+                    raw = SkyHttp.postJson(
+                        "${SkyHttp.BASE_URL}/models/$model:generateContent",
+                        apiKey,
+                        generateBody(prompt, null),
+                        callTimeoutSeconds = 50
+                    )
+                } catch (retry: SkyApiException) {
+                    legacyError = retry
+                }
+            } else {
+                legacyError = e
+            }
+        }
+        val response = raw
+        if (response != null) {
+            val parsed = parseScribePayload(extractGenerateContentText(response))
             if (parsed != null) return@withContext parsed
             legacyError = SkyApiException(-2, "unparseable text model response", "تعذّر فهم رد نموذج الكتابة. أعد المحاولة.")
-        } catch (e: SkyApiException) {
-            legacyError = e
         }
 
         // Fallback: Interactions API (the newer recommended endpoint).
@@ -212,6 +219,22 @@ class ScribeClient {
             throw legacyError ?: second
         }
     }
+
+    private fun generateBody(prompt: String, thinking: JsonObject?): String =
+        buildJsonObject {
+            putJsonArray("contents") {
+                add(buildJsonObject {
+                    put("role", "user")
+                    putJsonArray("parts") { add(buildJsonObject { put("text", prompt) }) }
+                })
+            }
+            putJsonObject("generationConfig") {
+                put("responseMimeType", "application/json")
+                put("temperature", 0.25)
+                put("maxOutputTokens", GeminiThinking.outputBudget(1024, thinking))
+                if (thinking != null) put("thinkingConfig", thinking)
+            }
+        }.toString()
 
     private fun extractGenerateContentText(raw: String): String {
         val root = SkyJson.parseToJsonElement(raw).jsonObject

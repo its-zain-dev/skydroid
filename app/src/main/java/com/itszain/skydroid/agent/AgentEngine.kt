@@ -33,6 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The SkyDroid agent loop.
@@ -68,6 +69,15 @@ class AgentEngine(
     private var userDeferred: CompletableDeferred<String?>? = null
     private var pauseDeferred: CompletableDeferred<Unit>? = null
 
+    // Eager voice state: the task started on the first clause of a sentence the user is
+    // still speaking. The final transcript may extend the goal while the task is running.
+    private var activeGoal: String = ""
+    private var eagerTask = false
+    private var eagerGoal: String? = null
+    private var eagerPending = false
+    private var eagerRevision = 0
+    private var eagerGrace: CompletableDeferred<Unit>? = null
+
     @Volatile
     private var pauseRequested = false
 
@@ -88,7 +98,7 @@ class AgentEngine(
 
     // ------------------------------------------------------------- lifecycle
 
-    override fun startTask(goal: String, initialDelayMs: Long) {
+    override fun startTask(goal: String, initialDelayMs: Long, eager: Boolean) {
         val trimmed = goal.trim()
         if (trimmed.isEmpty()) return
         val apiKey = prefs.apiKey
@@ -97,6 +107,10 @@ class AgentEngine(
             job = null
             resetWaiters()
             overlays.clearTarget()
+            activeGoal = trimmed
+            eagerTask = false
+            eagerGoal = null
+            eagerPending = false
             SkyCore.setState(
                 AgentUiState(
                     phase = AgentPhase.ERROR,
@@ -120,20 +134,38 @@ class AgentEngine(
         resetWaiters()
         pauseRequested = false
         overlays.clearTarget()
+
+        activeGoal = trimmed
+        eagerTask = eager && prefs.eagerVoice
+        eagerGoal = if (eager && prefs.eagerVoice) trimmed else null
+        eagerPending = eager && prefs.eagerVoice
+        eagerRevision = 0
+
+        // Local prelaunch: if the request starts with "open <app>" and the app is installed,
+        // bring it up before the first model call. The agent's first screenshot is then the
+        // target app instead of the user's previous screen.
+        val prelaunched = prelaunchOpenApp(trimmed)
+
         SkyCore.setState(
             AgentUiState(
                 phase = AgentPhase.THINKING,
                 goal = trimmed,
-                statusLine = "أجهّز الشاشة…",
+                statusLine = when {
+                    prelaunched != null -> "فتحت $prelaunched — أبدأ…"
+                    eagerTask -> "أبدأ فوراً…"
+                    else -> "أجهّز الشاشة…"
+                },
                 decisionModel = prefs.decisionModel,
                 speedMode = prefs.speedMode,
                 maxSteps = prefs.maxSteps,
                 startedAtMs = System.currentTimeMillis()
             )
         )
-        tts.speak(prefs, "حسناً، بدأت العمل على طلبك")
+        // No spoken "starting" line: talking over the user's sentence adds latency, hides
+        // the rest of the request from the recognizer, and delays the first action.
         job = scope.launch {
             try {
+                if (prelaunched != null) delay(if (eager) 80L else 160L)
                 runTask(trimmed, apiKey, initialDelayMs)
             } catch (ce: CancellationException) {
                 throw ce
@@ -151,6 +183,9 @@ class AgentEngine(
         job = null
         pauseRequested = false
         resetWaiters()
+        eagerTask = false
+        eagerPending = false
+        eagerGoal = null
         overlays.clearTarget()
         if (wasActive) {
             SkyCore.update {
@@ -190,6 +225,64 @@ class AgentEngine(
         val st = SkyCore.state.value
         if (st.goal.isBlank() || st.phase.isTerminal) return
         SkyCore.update { it.copy(guidance = RiskHeuristics.mergeGuidance(it.guidance, t)) }
+        // Lets a GOAL_REACHED answer that was computed before this guidance arrived
+        // continue for another step instead of finishing early.
+        eagerRevision++
+    }
+
+    /**
+     * The user finished the sentence whose first clause already started this task. The
+     * remainder becomes guidance and, when it adds a new instruction, the goal is extended
+     * to the full sentence so the next Decisions call plans the complete request.
+     */
+    override fun finishEagerListening(finalText: String) {
+        val goal = eagerGoal ?: return
+        eagerGoal = null
+        eagerPending = false
+        eagerTask = false
+        val full = finalText.trim()
+        val st = SkyCore.state.value
+        val gate = eagerGrace
+        val containsGoal = full.isNotBlank() && EagerCommand.containsClause(full, goal)
+        // Only text that repeats the eager clause or reads as a command belongs to this
+        // sentence; ambient chatter picked up by the open microphone is ignored.
+        val related = containsGoal || (full.isNotBlank() && EagerCommand.looksLikeCommand(full))
+        val remainder = if (related) EagerCommand.remainder(full, goal) else null
+        if (st.phase.isTerminal) {
+            if (gate != null && gate.isActive) gate.complete(Unit)
+            if (!related || remainder.isNullOrBlank()) return
+            // The first clause already finished before the sentence ended. A normally
+            // completed task continues with the rest, and a fresh command always starts;
+            // a stopped/failed/refused task is not silently restarted.
+            val shouldContinue = when (st.phase) {
+                AgentPhase.COMPLETED -> true
+                else -> !containsGoal && EagerCommand.looksLikeCommand(full)
+            }
+            if (shouldContinue) {
+                SkyCore.update { it.copy(goal = full) }
+                startTask(full, initialDelayMs = 120L, eager = false)
+            }
+            return
+        }
+        if (related) {
+            if (containsGoal) {
+                activeGoal = full
+                SkyCore.update { it.copy(goal = full) }
+                if (!remainder.isNullOrBlank()) addGuidance(remainder)
+            } else {
+                // The recognizer dropped the first clause ("post a new message" only) or the
+                // user gave a fresh instruction while the eager task is still running.
+                addGuidance(full)
+            }
+            // The remainder itself answers a task that is already waiting for the user;
+            // resume it now instead of leaving it blocked on a manual tap.
+            if (st.phase == AgentPhase.WAITING_USER) continueAfterUser(null)
+        }
+        if (gate != null && gate.isActive) gate.complete(Unit)
+    }
+
+    override fun stopSpeaking() {
+        tts.stop()
     }
 
     override fun confirmPending(allow: Boolean) {
@@ -207,13 +300,17 @@ class AgentEngine(
     }
 
     override fun retry() {
-        val goal = SkyCore.state.value.goal
+        val goal = activeGoal.ifBlank { SkyCore.state.value.goal }
         if (goal.isNotBlank()) startTask(goal, initialDelayMs = 420L)
     }
 
     override fun dismissResult() {
         if (!SkyCore.state.value.phase.isTerminal) return
         overlays.clearAllEffects()
+        activeGoal = ""
+        eagerTask = false
+        eagerPending = false
+        eagerGoal = null
         SkyCore.setState(
             AgentUiState(
                 decisionModel = prefs.decisionModel,
@@ -241,6 +338,9 @@ class AgentEngine(
         job = null
         pauseRequested = false
         resetWaiters()
+        eagerTask = false
+        eagerPending = false
+        eagerGoal = null
         scope.cancel()
     }
 
@@ -250,6 +350,8 @@ class AgentEngine(
         userDeferred?.let { if (it.isActive) it.cancel() }
         userDeferred = null
         pauseDeferred = null
+        eagerGrace?.let { if (it.isActive) it.complete(Unit) }
+        eagerGrace = null
     }
 
     // ----------------------------------------------------------- main loop
@@ -411,7 +513,7 @@ class AgentEngine(
             val historyLines = SkyCore.state.value.steps.takeLast(12).map { RiskHeuristics.formatHistory(it) }
             val effectiveAdvice = buildAdvice(advice, noChangeStreak, repeatCount)
             val input = DecisionStepInput(
-                goal = goal,
+                goal = activeGoal.ifBlank { goal },
                 guidance = SkyCore.state.value.guidance,
                 stepNumber = step,
                 maxSteps = stepBudget,
@@ -436,10 +538,11 @@ class AgentEngine(
             SkyCore.update {
                 it.copy(
                     phase = AgentPhase.THINKING,
-                    statusLine = if (fastest) "أفكر بسرعة…" else "أفكر…",
+                    statusLine = if (fastest) "أحدد الخطوة بسرعة…" else "أحدد الخطوة…",
                     step = step
                 )
             }
+            val eagerRevAtCall = eagerRevision
             val decisionStart = SystemClock.elapsedRealtime()
             val answers: DecisionAnswers = try {
                 decisionClient.decide(apiKey, prefs.decisionModel, request)
@@ -497,7 +600,49 @@ class AgentEngine(
             }
             if (progress == DecisionProtocol.PROGRESS_GOAL_REACHED) {
                 overlays.clearTarget()
-                completeTask("تمت المهمة", "أنجزت ما طلبته خلال $step خطوة.")
+                // The task may have been started from the first clause of a sentence that is
+                // still being spoken ("open Twitter… and post a new message"). Do not finish
+                // until the final transcript either arrives or the grace window expires.
+                var continueWithExtension = eagerRevision != eagerRevAtCall
+                if (!continueWithExtension && eagerPending && prefs.eagerVoice) {
+                    val revBefore = eagerRevision
+                    SkyCore.update {
+                        it.copy(
+                            phase = AgentPhase.THINKING,
+                            statusLine = "أكملت الجزء الأول — أستمع لباقي طلبك…",
+                            step = step
+                        )
+                    }
+                    val gate = CompletableDeferred<Unit>()
+                    eagerGrace = gate
+                    try {
+                        withTimeoutOrNull(EAGER_GRACE_MS) { gate.await() }
+                    } finally {
+                        if (eagerGrace === gate) eagerGrace = null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (eagerRevision != revBefore) continueWithExtension = true
+                }
+                if (continueWithExtension) {
+                    eagerTask = false
+                    eagerGoal = null
+                    SkyCore.update {
+                        it.copy(
+                            phase = AgentPhase.THINKING,
+                            statusLine = "أكمل طلبك — أبدأ بالباقي…",
+                            step = step
+                        )
+                    }
+                    advice = "You already completed the first part of the user's sentence. The goal and guidance now include the rest of the request: carry it out before finishing."
+                    continue
+                }
+                eagerTask = false
+                eagerPending = false
+                // If eagerGoal is still set, the user had not finished speaking when the grace
+                // window expired. Finish without speaking over them; keep eagerGoal so a late
+                // final transcript can still add the remainder (finishEagerListening).
+                val silentFinish = eagerGoal != null
+                completeTask("تمت المهمة", "أنجزت ما طلبته خلال $step خطوة.", speak = !silentFinish)
                 return
             }
             if (progress == DecisionProtocol.PROGRESS_BLOCKED ||
@@ -593,7 +738,7 @@ class AgentEngine(
                 }
                 SkyCore.update { it.copy(phase = AgentPhase.THINKING, statusLine = "أجهّز النص للكتابة…", step = step) }
                 val prompt = ScribePrompt.build(
-                    goal = goal,
+                    goal = activeGoal.ifBlank { goal },
                     guidance = SkyCore.state.value.guidance,
                     appLabel = tree.appLabel,
                     focusedFieldText = tree.focusedFieldText,
@@ -610,7 +755,7 @@ class AgentEngine(
                 currentCoroutineContext().ensureActive()
                 var resolved: ScribeResult? = scribeResult
                 if (resolved == null) {
-                    val fallback = ScribePrompt.literalFallback(goal)
+                    val fallback = ScribePrompt.literalFallback(activeGoal.ifBlank { goal })
                     if (fallback != null) {
                         resolved = ScribeResult(fallback, "كتابة النص المقتبس من طلبك")
                     } else {
@@ -1130,6 +1275,17 @@ class AgentEngine(
         if (SystemClock.uptimeMillis() < deadline) delay(90L)
     }
 
+    /**
+     * Launches the app named by an "open/افتح <app>" request before any model call, when
+     * the target resolves to an installed app. Returns the app label when launched.
+     */
+    private fun prelaunchOpenApp(goal: String): String? {
+        val clause = EagerCommand.firstActionableClause(goal) ?: goal
+        val target = EagerCommand.openAppTarget(clause) ?: return null
+        val app = appRegistry.resolve(target) ?: return null
+        return if (appRegistry.launch(app.packageName)) app.label else null
+    }
+
     private suspend fun waitForUser(title: String, message: String, speak: String): String? {
         overlays.clearTarget()
         SkyCore.update {
@@ -1165,7 +1321,7 @@ class AgentEngine(
         return reply
     }
 
-    private fun completeTask(title: String, message: String) {
+    private fun completeTask(title: String, message: String, speak: Boolean = true) {
         overlays.clearTarget()
         SkyCore.update {
             it.copy(
@@ -1177,7 +1333,7 @@ class AgentEngine(
                 errorMessage = null
             )
         }
-        tts.speak(prefs, "تمت المهمة بنجاح")
+        if (speak) tts.speak(prefs, "تمت المهمة بنجاح")
     }
 
     private fun failTask(title: String, message: String) {
@@ -1216,5 +1372,10 @@ class AgentEngine(
             parts.add("The same action was just repeated. Prefer a different action or target.")
         }
         return parts.joinToString(" ").ifBlank { null }
+    }
+
+    companion object {
+        /** How long a finished first clause waits for the user's final transcript. */
+        private const val EAGER_GRACE_MS = 2200L
     }
 }

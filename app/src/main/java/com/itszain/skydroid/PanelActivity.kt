@@ -1,6 +1,8 @@
 package com.itszain.skydroid
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.itszain.skydroid.core.AgentPhase
 import com.itszain.skydroid.core.AgentUiState
 import com.itszain.skydroid.core.Prefs
@@ -91,6 +94,12 @@ class PanelActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         SkyCore.requestPanel(intent.getStringExtra(EXTRA_MODE) ?: "panel")
+        val startupPrefs = Prefs(this)
+        if (startupPrefs.voiceEnabled && startupPrefs.handsFreeVoice && SkyCore.controller != null &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            VoiceBridge(this).start()
+        }
         setContent {
             val ctx = LocalContext.current
             val prefs = remember { Prefs(ctx) }
@@ -113,15 +122,10 @@ class PanelActivity : ComponentActivity() {
                         localError = "أضف مفتاح Gemini API من الشاشة الرئيسية لـ SkyDroid أولاً."
                     else -> {
                         localError = null
-                        voice.stop()
                         SkyCore.controller?.startTask(goal, initialDelayMs = 360L)
                         finish()
                     }
                 }
-            }
-            voice.onFinalText = { text ->
-                draft = text
-                if (prefs.autoSendVoice) submitGoal(text)
             }
 
             SkyTheme {

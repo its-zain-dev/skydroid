@@ -58,6 +58,21 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUTO_SEND_VOICE, true)
         set(value) = sp.edit().putBoolean(KEY_AUTO_SEND_VOICE, value).apply()
 
+    /** Keep the microphone service listening between tasks for a continuous conversation. */
+    var handsFreeVoice: Boolean
+        get() = sp.getBoolean(KEY_HANDS_FREE_VOICE, true)
+        set(value) = sp.edit().putBoolean(KEY_HANDS_FREE_VOICE, value).apply()
+
+    /** Start safe app-opening clauses while the user is still speaking the rest of the sentence. */
+    var eagerVoice: Boolean
+        get() = sp.getBoolean(KEY_EAGER_VOICE, true)
+        set(value) = sp.edit().putBoolean(KEY_EAGER_VOICE, value).apply()
+
+    /** Set once the user has started the voice conversation; lets the app re-arm it on open. */
+    var voiceEnabled: Boolean
+        get() = sp.getBoolean(KEY_VOICE_ENABLED, false)
+        set(value) = sp.edit().putBoolean(KEY_VOICE_ENABLED, value).apply()
+
     var showBubble: Boolean
         get() = sp.getBoolean(KEY_SHOW_BUBBLE, true)
         set(value) = sp.edit().putBoolean(KEY_SHOW_BUBBLE, value).apply()
@@ -96,6 +111,9 @@ class Prefs(context: Context) {
         private const val KEY_REVIEW_EVERY_STEP = "review_every_step"
         private const val KEY_VOICE_REPLIES = "voice_replies"
         private const val KEY_AUTO_SEND_VOICE = "auto_send_voice"
+        private const val KEY_HANDS_FREE_VOICE = "hands_free_voice"
+        private const val KEY_EAGER_VOICE = "eager_voice"
+        private const val KEY_VOICE_ENABLED = "voice_enabled"
         private const val KEY_PATIENT_MODE = "patient_mode"
         const val PREFS_NAME = "skydroid_prefs"
         const val KEY_SHOW_BUBBLE = "show_bubble"

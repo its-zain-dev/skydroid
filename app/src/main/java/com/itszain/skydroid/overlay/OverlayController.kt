@@ -392,7 +392,7 @@ class OverlayController(
     }
 
     private fun defaultStatus(phase: AgentPhase): String = when (phase) {
-        AgentPhase.THINKING -> "أفكر…"
+        AgentPhase.THINKING -> "أستجيب…"
         AgentPhase.ACTING -> "أنفّذ…"
         AgentPhase.WAITING_CONFIRM -> "بانتظار تأكيدك"
         AgentPhase.WAITING_USER -> "أحتاج مساعدتك"
