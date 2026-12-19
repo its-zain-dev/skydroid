@@ -227,9 +227,9 @@ class VoiceService : Service(), VoiceInput.Listener, SttSessionListener {
     }
 
     private fun sttLanguageForGemini(): String = when (prefs.sttLanguage) {
-        Prefs.STT_LANG_AUTO -> ""
         Prefs.STT_LANG_EN -> "en-US"
-        else -> "ar-SA"
+        Prefs.STT_LANG_AR -> "ar-SA"
+        else -> ""
     }
 
     private fun stopAllBackends() {
@@ -433,7 +433,11 @@ class VoiceService : Service(), VoiceInput.Listener, SttSessionListener {
     override fun onResult(text: String) {
         val speaking = SkyCore.agentSpeaking.value || SkyCore.msSinceAgentSpeech() < 900L
         val echo = !bargedIn && speaking && isEcho(text)
-        val interrupted = bargedIn
+        // Flash VAD only emits finalized transcripts (no competing partial calls), so
+        // barge-in must also happen here when no partial arrived first.
+        val newBargeIn = text.isNotBlank() && speaking && !echo
+        val interrupted = bargedIn || newBargeIn
+        if (newBargeIn) SkyCore.controller?.stopSpeaking()
         bargedIn = false
         val isStreaming = activeBackend == ActiveBackend.GEMINI_LIVE || activeBackend == ActiveBackend.GEMINI_FLASH
         if (!isStreaming) {

@@ -88,9 +88,9 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_STT_FLASH_MODEL, DEFAULT_STT_FLASH_MODEL) ?: DEFAULT_STT_FLASH_MODEL
         set(value) = sp.edit().putString(KEY_STT_FLASH_MODEL, value.trim().ifEmpty { DEFAULT_STT_FLASH_MODEL }).apply()
 
-    /** Spoken language hint: "auto", "ar-SA", or "en-US". */
+    /** Spoken language hint: "auto" (default), "ar-SA", or "en-US". */
     var sttLanguage: String
-        get() = sp.getString(KEY_STT_LANGUAGE, STT_LANG_AR) ?: STT_LANG_AR
+        get() = sp.getString(KEY_STT_LANGUAGE, STT_LANG_AUTO) ?: STT_LANG_AUTO
         set(value) = sp.edit().putString(KEY_STT_LANGUAGE, value).apply()
 
     /** Minimal non-clickable floating circle at the bottom displaying live speech text. */

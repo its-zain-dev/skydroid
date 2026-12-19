@@ -126,4 +126,66 @@ class SpeechAudioTest {
         assertEquals(EarlySpeechDetector.Action.DISCARD, resumed)
         assertFalse(early.hasValidSnapshot)
     }
+
+    @Test
+    fun `energy vad detects quiet speech above the adaptive floor`() {
+        val vad = EnergyVad(
+            marginDb = 8.0,
+            minDb = -55.0,
+            startMs = 90,
+            hangoverMs = 500,
+            initialNoiseDb = -65.0
+        )
+        repeat(4) { vad.feed(toneChunk(amplitude = 200)) }
+        assertTrue("Expected quiet speech around -47 dBFS to open VAD", vad.isActive)
+    }
+
+    @Test
+    fun `flash vad keeps softer speech after a loud opening without noise escape cutoff`() {
+        val vad = EnergyVad(
+            marginDb = 8.0,
+            minDb = -55.0,
+            startMs = 90,
+            hangoverMs = 500,
+            noiseEscapeMs = 0,
+            maxUtteranceS = 20.0,
+            initialNoiseDb = -65.0
+        )
+        repeat(4) { vad.feed(toneChunk(amplitude = 15_000)) }
+        assertTrue(vad.isActive)
+
+        var ended = false
+        repeat(40) {
+            vad.feed(toneChunk(amplitude = 2_000)).forEach { if (it is VadEvent.End) ended = true }
+        }
+        assertFalse("Softer speech after a loud peak must not trigger noise escape", ended)
+        assertTrue(vad.isActive)
+
+        repeat(20) {
+            vad.feed(silenceChunk()).forEach { if (it is VadEvent.End) ended = true }
+        }
+        assertTrue(ended)
+        assertFalse(vad.isActive)
+    }
+
+    @Test
+    fun `early speech detector triggers at most once per utterance`() {
+        val early = EarlySpeechDetector(pauseMs = 250)
+        repeat(3) { early.feed(toneChunk(amplitude = 8_000)) }
+
+        var triggers = 0
+        repeat(10) {
+            if (early.feed(silenceChunk()) == EarlySpeechDetector.Action.START_EARLY) triggers++
+        }
+        assertEquals(1, triggers)
+        assertEquals(EarlySpeechDetector.Action.DISCARD, early.feed(toneChunk(amplitude = 8_000)))
+        assertFalse(early.hasValidSnapshot)
+
+        triggers = 0
+        repeat(10) {
+            if (early.feed(silenceChunk()) == EarlySpeechDetector.Action.START_EARLY) triggers++
+        }
+        assertEquals("A resumed utterance waits for its final VAD snapshot", 0, triggers)
+        assertFalse(early.hasValidSnapshot)
+    }
 }

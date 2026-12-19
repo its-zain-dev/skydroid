@@ -312,7 +312,7 @@ class EarlySpeechDetector(
             i += step
         }
 
-        if (heard && silentSamples * 1000L >= pauseMs.toLong() * rate.toLong() && !hasValidSnapshot) {
+        if (heard && !snapped && silentSamples * 1000L >= pauseMs.toLong() * rate.toLong()) {
             snapped = true
             hasValidSnapshot = true
             return Action.START_EARLY

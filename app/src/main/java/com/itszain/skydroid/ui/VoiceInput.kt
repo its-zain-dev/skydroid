@@ -27,7 +27,7 @@ import com.itszain.skydroid.service.VoiceService
 class VoiceInput(
     private val context: Context,
     private val listener: Listener,
-    private val languageProvider: () -> String = { Prefs.STT_LANG_AR }
+    private val languageProvider: () -> String = { Prefs.STT_LANG_AUTO }
 ) : RecognitionListener {
 
     interface Listener {

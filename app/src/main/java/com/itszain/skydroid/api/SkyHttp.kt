@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -54,7 +55,8 @@ internal object SkyHttp {
         url: String,
         apiKey: String,
         body: String,
-        callTimeoutSeconds: Long = 45
+        callTimeoutSeconds: Long = 45,
+        onCall: ((Call) -> Unit)? = null
     ): String {
         val request = Request.Builder()
             .url(url)
@@ -64,9 +66,10 @@ internal object SkyHttp {
             .build()
         val call = client.newBuilder()
             .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
-            .readTimeout(callTimeoutSeconds - 2, TimeUnit.SECONDS)
+            .readTimeout((callTimeoutSeconds - 2).coerceAtLeast(1), TimeUnit.SECONDS)
             .build()
             .newCall(request)
+        onCall?.invoke(call)
         try {
             call.execute().use { response ->
                 val text = response.body?.string().orEmpty()

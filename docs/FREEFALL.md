@@ -94,7 +94,7 @@ Gemini يحسب رموز التفكير ضمن `maxOutputTokens`، لذا تُض
 
 | فكرة Freefall | تطبيق SkyDroid على أندرويد |
 |---|---|
-| بث صوتي حي + VAD محلي (`vad.py` + `early.py` + `stt.py`) | `audio/GeminiStt.kt` (`gemini-transcribe-live-1` WebSocket مباشر، ثم بديل تلقائي `gemini-3.5-flash-lite` مع `EnergyVad` و`EarlySpeechDetector` يبدأ التفريغ عند وقفة 250ms قبل نهاية 500ms)، ثم بديل أندرويد مضبوط بمهلة قصيرة (1.15s) |
+| بث صوتي حي + VAD محلي (`vad.py` + `early.py` + `stt.py`) | `audio/GeminiStt.kt` (`gemini-transcribe-live-1` WebSocket مباشر مع فك إطارات JSON الثنائية وإرسال `realtimeInput.audio`، ثم بديل تلقائي `gemini-3.5-flash-lite` مع `EnergyVad` حسّاس و`EarlySpeechDetector` يبدأ التفريغ عند وقفة 250ms قبل نهاية 500ms وطلب واحد لكل جملة)، ثم بديل أندرويد مضبوط بمهلة قصيرة (1.15s) |
 | تنظيف النص الصوتي (`utterance.py`) | `SpeechAudio.cleanTranscript()` لإزالة `[BLANK_AUDIO]` و`(cough)` و`♪` |
 | مؤشر عائم صغير مع فقاعة نص (`BuddyView` + `SpeechBubble`) | `overlay/VoiceOrbView.kt`: دائرة عائمة غير قابلة للنقر (`FLAG_NOT_TOUCHABLE`) أسفل الشاشة تتفاعل مع `micLevel` وتعرض كلامك لحظياً دون تغطية الشاشة |
 | الأوامر الفورية بدون نموذج (`instant.py` + `open_links.py`) | `agent/InstantCommands.kt`: تمرير، صفحات، «كمان / شوية زيادة» خلال 15s، رجوع/الرئيسية/الأخيرة/الإشعارات/الإعدادات السريعة/لقطة شاشة، أوامر المتصفح فقط داخل متصفح، روابط آمنة `http/https/mailto`، تكبير/تصغير، نقر/مزدوج/مطوّل، كتابة حرفية، صوت وفلاش، وإعدادات النظام (واي فاي، بلوتوث…) |
@@ -128,7 +128,7 @@ Gemini يحسب رموز التفكير ضمن `maxOutputTokens`، لذا تُض
 |---|---|
 | تحليل الجملة الجزئية وبوابة البدء المبكر | `EagerCommandTest.kt` |
 | الأوامر المحلية الفورية: التمرير، الصفحات، التكرار خلال 15s، اختصارات أندرويد والمتصفح، الروابط الآمنة، إعدادات النظام، النقر/الكتابة، والتأكيد الصوتي | `InstantCommandsTest.kt` |
-| VAD بالطاقة والهروب من الضجيج، بدء التفريغ عند الوقفة، تنظيف النص، WAV، ومستوى الميكروفون | `SpeechAudioTest.kt` |
+| VAD بالطاقة وعدم قطع الكلام الأهدأ، بدء التفريغ مرة واحدة عند الوقفة، تنظيف النص، WAV، ومستوى الميكروفون، وحمولات STT السلكية | `SpeechAudioTest.kt` و`GeminiSttWireTest.kt` |
 | أقل إعداد تفكير وميزانية الإخراج | `GeminiThinkingTest.kt` |
 
 التفاصيل المعمارية الكاملة وأوامر البناء في [`README.md`](../README.md).

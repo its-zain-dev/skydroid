@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -22,10 +23,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -69,13 +72,20 @@ class GeminiLiveTranscriber(
     private var socket: WebSocket? = null
     private var recorder: PcmMicRecorder? = null
     private var reconnectRunnable: Runnable? = null
+    @Volatile
+    private var setupTimeout: Runnable? = null
     private var lastInterim = ""
     private var turnText = StringBuilder()
     private var reconnectAttempts = 0
     private var lastLevelSentAt = 0L
+    /** Raw PCM accumulated on the recorder thread until ~100 ms is ready to send. */
+    @Volatile
+    private var pendingAudio = ByteArray(0)
 
     private val wsClient by lazy {
         SkyHttp.client.newBuilder()
+            // The inherited 70s call timeout would kill the long-lived Live WebSocket.
+            .callTimeout(0L, TimeUnit.MILLISECONDS)
             .readTimeout(0L, TimeUnit.MILLISECONDS)
             .pingInterval(20L, TimeUnit.SECONDS)
             .build()
@@ -100,8 +110,10 @@ class GeminiLiveTranscriber(
     fun stop() {
         active.set(false)
         setupDone.set(false)
+        disarmSetupTimeout()
         reconnectRunnable?.let { main.removeCallbacks(it) }
         reconnectRunnable = null
+        pendingAudio = ByteArray(0)
         recorder?.stop()
         recorder = null
         closeSocket()
@@ -110,6 +122,7 @@ class GeminiLiveTranscriber(
     private fun connectSocket() {
         if (!active.get()) return
         setupDone.set(false)
+        pendingAudio = ByteArray(0)
         lastInterim = ""
         turnText.clear()
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
@@ -122,11 +135,19 @@ class GeminiLiveTranscriber(
                     return
                 }
                 webSocket.send(buildSetupPayload())
+                armSetupTimeout(webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!active.get() || socket !== webSocket) return
                 handleServerMessage(text)
+            }
+
+            // The Live API sends most server messages as binary WebSocket frames containing
+            // UTF-8 JSON. OkHttp routes those to the ByteString overload, not String.
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (!active.get() || socket !== webSocket) return
+                handleServerMessage(bytes.utf8())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -135,6 +156,7 @@ class GeminiLiveTranscriber(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!active.get() || socket !== webSocket) return
+                disarmSetupTimeout()
                 setupDone.set(false)
                 // Flush any interim text that never got a final event before close.
                 flushInterimIfNeeded()
@@ -157,6 +179,7 @@ class GeminiLiveTranscriber(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!active.get() || socket !== webSocket) return
+                disarmSetupTimeout()
                 setupDone.set(false)
                 flushInterimIfNeeded()
                 val code = response?.code ?: 0
@@ -194,6 +217,7 @@ class GeminiLiveTranscriber(
     }
 
     private fun closeSocket() {
+        disarmSetupTimeout()
         val ws = socket ?: return
         socket = null
         try {
@@ -201,6 +225,25 @@ class GeminiLiveTranscriber(
         } catch (_: Throwable) {
             try { ws.cancel() } catch (_: Throwable) {}
         }
+    }
+
+    private fun armSetupTimeout(webSocket: WebSocket) {
+        disarmSetupTimeout()
+        val r = Runnable {
+            setupTimeout = null
+            if (active.get() && socket === webSocket && !setupDone.get()) {
+                // No setupComplete: cancel the socket so onFailure retries/falls back quickly
+                // instead of sitting silent until the server's 120-second idle timeout.
+                try { webSocket.cancel() } catch (_: Throwable) {}
+            }
+        }
+        setupTimeout = r
+        main.postDelayed(r, SETUP_TIMEOUT_MS)
+    }
+
+    private fun disarmSetupTimeout() {
+        setupTimeout?.let { main.removeCallbacks(it) }
+        setupTimeout = null
     }
 
     private fun scheduleReconnect() {
@@ -237,19 +280,18 @@ class GeminiLiveTranscriber(
             val level = SpeechAudio.micLevelFromDbfs(SpeechAudio.rmsDbfs(chunk))
             main.post { if (active.get()) listener.onMicLevel(level) }
         }
-        val ws = socket ?: return
-        if (!setupDone.get()) return
-        val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
-        val msg = buildJsonObject {
-            putJsonObject("realtimeInput") {
-                putJsonArray("mediaChunks") {
-                    add(buildJsonObject {
-                        put("mimeType", "audio/pcm;rate=${SpeechAudio.DEFAULT_RATE}")
-                        put("data", b64)
-                    })
-                }
-            }
-        }.toString()
+        val ws = socket
+        if (ws == null || !setupDone.get()) {
+            pendingAudio = ByteArray(0)
+            return
+        }
+        if (chunk.isNotEmpty()) pendingAudio += chunk
+        // ~100 ms PCM batches are the Live API's recommended input cadence.
+        if (pendingAudio.size < AUDIO_BATCH_BYTES) return
+        val pcm = pendingAudio
+        pendingAudio = ByteArray(0)
+        val b64 = Base64.encodeToString(pcm, Base64.NO_WRAP)
+        val msg = GeminiSttWire.liveAudioPayload(b64)
         try {
             ws.send(msg)
         } catch (_: Throwable) {
@@ -257,38 +299,8 @@ class GeminiLiveTranscriber(
         }
     }
 
-    private fun buildSetupPayload(): String {
-        val modelRes = if (model.startsWith("models/")) model else "models/$model"
-        val vocab = customVocabulary
-            .map { it.trim() }
-            .filter { it.length in 2..40 }
-            .distinct()
-            .take(150)
-        return buildJsonObject {
-            putJsonObject("setup") {
-                put("model", modelRes)
-                putJsonObject("generationConfig") {
-                    putJsonArray("responseModalities") { add(JsonPrimitive("TEXT")) }
-                }
-                putJsonObject("inputAudioTranscription") {
-                    put("mode", "VERBATIM")
-                    if (languageCode.isNotBlank()) {
-                        putJsonArray("languageCodes") { add(JsonPrimitive(languageCode)) }
-                    }
-                    if (vocab.isNotEmpty()) {
-                        putJsonArray("customVocabulary") { vocab.forEach { add(JsonPrimitive(it)) } }
-                    }
-                }
-                putJsonObject("realtimeInputConfig") {
-                    put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
-                    putJsonObject("automaticActivityDetection") {
-                        put("silenceDurationMs", 450)
-                        put("prefixPaddingMs", 120)
-                    }
-                }
-            }
-        }.toString()
-    }
+    private fun buildSetupPayload(): String =
+        GeminiSttWire.liveSetupPayload(model, languageCode, customVocabulary)
 
     private fun handleServerMessage(raw: String) {
         val root = try {
@@ -297,6 +309,7 @@ class GeminiLiveTranscriber(
             return
         }
         if (root.containsKey("setupComplete")) {
+            disarmSetupTimeout()
             setupDone.set(true)
             reconnectAttempts = 0
             main.post { if (active.get()) listener.onReady("Gemini Live") }
@@ -388,14 +401,21 @@ class GeminiLiveTranscriber(
             main.post { if (active.get()) listener.onFinal(pending) }
         }
     }
+
+    private companion object {
+        const val SETUP_TIMEOUT_MS = 8000L
+        const val AUDIO_BATCH_BYTES = (SpeechAudio.DEFAULT_RATE * 2) / 10
+    }
 }
 
 /**
  * Freefall-style fast VAD + early-pause transcription backed by `generateContent` with inline
  * 16 kHz mono WAV audio (`src/freefall/audio/vad.py` + `early.py` + `stt.py`).
  *
- * Uses [GeminiThinking] for zero/minimal thinking latency, starts transcribing during the
- * trailing 250 ms pause before the 500 ms VAD hangover ends, and emits live partials every ~1 s.
+ * Uses [GeminiThinking] for zero/minimal thinking latency and starts transcribing during the
+ * trailing 250 ms pause before the 500 ms VAD hangover ends. Only one transcription call runs
+ * per utterance (the early snapshot is cancelled on the fly if speech resumes), avoiding the
+ * slow pile-up of full growing-utterance requests while the user is still talking.
  */
 class GeminiFlashTranscriber(
     private val apiKey: String,
@@ -406,20 +426,37 @@ class GeminiFlashTranscriber(
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = AtomicBoolean(false)
-    private val vad = EnergyVad(hangoverMs = 500, noiseEscapeMs = 750)
-    private val early = EarlySpeechDetector(pauseMs = 250)
-
-    private class EarlySlot(
-        @Volatile var valid: Boolean = true,
-        @Volatile var result: String? = null,
-        @Volatile var job: Job? = null
+    // Sensitive enough for normal/quiet phone speech and never cut speech mid-sentence:
+    // the Freefall steady-noise escape is disabled for STT (it truncated softer words
+    // after a loud first word). A loud sustained noise still closes via maxUtteranceS.
+    private val vad = EnergyVad(
+        marginDb = 8.0,
+        minDb = -55.0,
+        startMs = 90,
+        hangoverMs = 500,
+        noiseEscapeMs = 0,
+        maxUtteranceS = 20.0,
+        initialNoiseDb = -65.0
     )
+    private val early = EarlySpeechDetector(
+        pauseMs = 250,
+        marginDb = 8.0,
+        minDb = -55.0,
+        afterMarginDb = 5.0,
+        afterMinDb = -62.0,
+        initialNoiseDb = -65.0
+    )
+
+    private class EarlySlot {
+        @Volatile var valid: Boolean = true
+        @Volatile var result: String? = null
+        @Volatile var job: Job? = null
+        @Volatile var call: Call? = null
+    }
 
     private var recorder: PcmMicRecorder? = null
     @Volatile
     private var currentEarly: EarlySlot? = null
-    private var partialJob: Job? = null
-    private var lastPartialAt = 0L
     private var lastLevelSentAt = 0L
     @Volatile
     private var thinkingUnsupported = false
@@ -442,8 +479,6 @@ class GeminiFlashTranscriber(
     fun stop() {
         active.set(false)
         cancelEarly()
-        partialJob?.cancel()
-        partialJob = null
         recorder?.stop()
         recorder = null
         scope.cancel()
@@ -452,9 +487,11 @@ class GeminiFlashTranscriber(
     private fun handleChunk(chunk: ByteArray) {
         if (!active.get()) return
         val now = android.os.SystemClock.elapsedRealtime()
-        val emitPartial = vad.isActive && (partialJob == null || partialJob?.isActive != true) && (now - lastPartialAt >= 950L)
 
-        val events = synchronized(vad) { vad.feed(chunk, emitSpeech = emitPartial) }
+        // No partial API calls during speech: they re-upload the whole growing utterance,
+        // compete with the early/final call and made Flash VAD feel slow. emitSpeech=false
+        // also avoids copying the entire VAD buffer on every 30 ms chunk.
+        val events = synchronized(vad) { vad.feed(chunk, emitSpeech = false) }
 
         if (now - lastLevelSentAt >= 55L) {
             lastLevelSentAt = now
@@ -462,47 +499,32 @@ class GeminiFlashTranscriber(
             main.post { if (active.get()) listener.onMicLevel(level) }
         }
 
-        var fedEarly = false
         for (ev in events) {
             when (ev) {
                 is VadEvent.Start -> {
                     cancelEarly()
                     early.reset(vad.noiseDb)
-                    fedEarly = true
-                    lastPartialAt = now
                 }
-                is VadEvent.Speech -> {
-                    lastPartialAt = now
-                    launchPartial(ev.pcm)
-                    if (!fedEarly) {
-                        processEarly(chunk, ev.pcm)
-                        fedEarly = true
-                    }
-                }
-                is VadEvent.End -> {
-                    if (!fedEarly) {
-                        processEarly(chunk, ev.pcm)
-                        fedEarly = true
-                    }
-                    finalizeUtterance(ev.pcm)
-                }
+                is VadEvent.End -> finalizeUtterance(ev.pcm)
+                is VadEvent.Speech -> Unit
             }
         }
-        if (vad.isActive && !fedEarly) {
-            processEarly(chunk, null)
-        }
+        if (vad.isActive) processEarly(chunk)
     }
 
-    private fun processEarly(chunk: ByteArray, fullSnapshot: ByteArray?) {
+    private fun processEarly(chunk: ByteArray) {
         when (early.feed(chunk)) {
             EarlySpeechDetector.Action.START_EARLY -> {
-                val snap = fullSnapshot ?: synchronized(vad) { vad.utteranceBytes() }
-                if (snap.size < SpeechAudio.DEFAULT_RATE / 5) return
+                if (currentEarly?.valid == true) return
+                val snap = synchronized(vad) { vad.utteranceBytes() }
+                if (snap.size < MIN_UTTERANCE_BYTES) return
                 cancelEarly()
                 val slot = EarlySlot()
                 currentEarly = slot
                 slot.job = scope.launch {
-                    val tx = transcribeSafely(snap)
+                    val tx = transcribeSafely(snap) { call ->
+                        if (slot.valid) slot.call = call else call.cancel()
+                    }
                     if (slot.valid && !tx.isNullOrBlank()) {
                         slot.result = tx
                     }
@@ -519,28 +541,18 @@ class GeminiFlashTranscriber(
         slot.valid = false
         slot.result = null
         slot.job?.cancel()
-    }
-
-    private fun launchPartial(pcm: ByteArray) {
-        if (pcm.size < SpeechAudio.DEFAULT_RATE / 2) return
-        partialJob = scope.launch {
-            val tx = transcribeSafely(pcm) ?: return@launch
-            if (active.get() && vad.isActive) {
-                main.post { if (active.get()) listener.onPartial(tx) }
-            }
-        }
+        slot.call?.cancel()
     }
 
     private fun finalizeUtterance(pcm: ByteArray) {
         val slot = currentEarly
         currentEarly = null
-        partialJob?.cancel()
-        partialJob = null
 
         if (!SpeechAudio.heardSpeech(pcm)) {
             slot?.let {
                 it.valid = false
                 it.job?.cancel()
+                it.call?.cancel()
             }
             return
         }
@@ -551,13 +563,18 @@ class GeminiFlashTranscriber(
                 if (!cached.isNullOrBlank()) {
                     text = cached
                 } else {
-                    try { slot.job?.join() } catch (_: CancellationException) {}
+                    // The early snapshot has had a head start; wait briefly for it instead
+                    // of launching a duplicate request, then fall back to the full audio.
+                    withTimeoutOrNull(EARLY_WAIT_MS) { slot.job?.join() }
                     if (slot.valid) text = slot.result
                 }
-            } else {
-                slot?.job?.cancel()
             }
             if (text.isNullOrBlank()) {
+                slot?.let {
+                    it.valid = false
+                    it.job?.cancel()
+                    it.call?.cancel()
+                }
                 text = transcribeOrReport(pcm)
             }
             val cleaned = SpeechAudio.cleanTranscript(text.orEmpty())
@@ -567,8 +584,11 @@ class GeminiFlashTranscriber(
         }
     }
 
-    private suspend fun transcribeSafely(pcm: ByteArray): String? = try {
-        val raw = callGeminiStt(pcm)
+    private suspend fun transcribeSafely(
+        pcm: ByteArray,
+        onCall: ((Call) -> Unit)? = null
+    ): String? = try {
+        val raw = callGeminiStt(pcm, onCall)
         SpeechAudio.cleanTranscript(raw).ifBlank { null }
     } catch (ce: CancellationException) {
         throw ce
@@ -577,7 +597,7 @@ class GeminiFlashTranscriber(
     }
 
     private suspend fun transcribeOrReport(pcm: ByteArray): String? = try {
-        callGeminiStt(pcm)
+        callGeminiStt(pcm, null)
     } catch (ce: CancellationException) {
         throw ce
     } catch (e: com.itszain.skydroid.api.SkyApiException) {
@@ -593,22 +613,18 @@ class GeminiFlashTranscriber(
         null
     }
 
-    private fun callGeminiStt(pcm: ByteArray): String {
+    private fun callGeminiStt(pcm: ByteArray, onCall: ((Call) -> Unit)?): String {
         val wav = SpeechAudio.pcmToWav(pcm, SpeechAudio.DEFAULT_RATE)
         val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
-        val langPrefix = when (languageCode.lowercase().substringBefore('-')) {
-            "ar" -> "The speaker uses Arabic (may include English app names). "
-            "en" -> "The speaker uses English. "
-            else -> ""
-        }
-        val prompt = "${langPrefix}Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
+        val prompt = GeminiSttWire.flashPrompt(languageCode)
         val thinking = if (thinkingUnsupported) null else GeminiThinking.configFor(model)
         val raw = try {
             SkyHttp.postJson(
                 "${SkyHttp.BASE_URL}/models/$model:generateContent",
                 apiKey,
                 buildRequestBody(b64, prompt, thinking),
-                callTimeoutSeconds = 18
+                callTimeoutSeconds = STT_TIMEOUT_SECONDS,
+                onCall = onCall
             )
         } catch (e: com.itszain.skydroid.api.SkyApiException) {
             if (e.statusCode == 400 && thinking != null) {
@@ -617,7 +633,8 @@ class GeminiFlashTranscriber(
                     "${SkyHttp.BASE_URL}/models/$model:generateContent",
                     apiKey,
                     buildRequestBody(b64, prompt, null),
-                    callTimeoutSeconds = 18
+                    callTimeoutSeconds = STT_TIMEOUT_SECONDS,
+                    onCall = onCall
                 )
             } else {
                 throw e
@@ -658,5 +675,11 @@ class GeminiFlashTranscriber(
             val isThought = (obj["thought"] as? JsonPrimitive)?.contentOrNull == "true"
             if (isThought) "" else (obj["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         }.trim()
+    }
+
+    private companion object {
+        const val MIN_UTTERANCE_BYTES = SpeechAudio.DEFAULT_RATE / 5
+        const val EARLY_WAIT_MS = 3500L
+        const val STT_TIMEOUT_SECONDS = 15L
     }
 }
