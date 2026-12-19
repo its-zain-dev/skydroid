@@ -40,6 +40,42 @@ class ActionExecutor(private val service: SkyAccessibilityService) {
         return dispatch(gesture)
     }
 
+    suspend fun doubleTapPoint(x: Int, y: Int): Boolean {
+        val first = tapPoint(x, y)
+        delay(85L)
+        return tapPoint(x, y) || first
+    }
+
+    suspend fun pinchZoom(zoomIn: Boolean): Boolean {
+        val cx = (service.screenWidth / 2f).coerceAtLeast(100f)
+        val cy = (service.screenHeight / 2f).coerceAtLeast(100f)
+        val near = (minOf(service.screenWidth, service.screenHeight) * 0.08f).coerceIn(40f, 120f)
+        val far = (minOf(service.screenWidth, service.screenHeight) * 0.30f).coerceIn(160f, 380f)
+        val p1 = Path().apply {
+            if (zoomIn) {
+                moveTo(cx - near, cy)
+                lineTo(cx - far, cy)
+            } else {
+                moveTo(cx - far, cy)
+                lineTo(cx - near, cy)
+            }
+        }
+        val p2 = Path().apply {
+            if (zoomIn) {
+                moveTo(cx + near, cy)
+                lineTo(cx + far, cy)
+            } else {
+                moveTo(cx + far, cy)
+                lineTo(cx + near, cy)
+            }
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0L, 260L))
+            .addStroke(GestureDescription.StrokeDescription(p2, 0L, 260L))
+            .build()
+        return dispatch(gesture)
+    }
+
     suspend fun longPressPoint(x: Int, y: Int, durationMs: Long = 700L): Boolean {
         val px = x.coerceIn(1, service.screenWidth - 2).toFloat()
         val py = y.coerceIn(1, service.screenHeight - 2).toFloat()

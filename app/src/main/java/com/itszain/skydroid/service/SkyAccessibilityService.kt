@@ -60,6 +60,15 @@ class SkyAccessibilityService : AccessibilityService() {
         SkyCore.setServiceConnected(true)
         SkyCore.controller = engine
         overlays.attach()
+        // Auto-start click-free hands-free listening if permission was already granted.
+        if (prefs.handsFreeVoice && prefs.voiceEnabled &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            VoiceService.start(this)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

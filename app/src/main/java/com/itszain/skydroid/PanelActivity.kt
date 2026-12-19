@@ -219,15 +219,15 @@ private fun PanelContent(
 ) {
     val hasTask = state.goal.isNotBlank() || state.phase != AgentPhase.IDLE
     val pending = state.pending
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
-    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.50f).dp
+    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Dimmed scrim: tapping outside the sheet closes the panel but leaves any task running.
+        // Light scrim: tapping outside the compact card closes it without blocking the whole view.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0x99030812))
+                .background(Color(0x44030812))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -239,8 +239,9 @@ private fun PanelContent(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeight)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
                 .clip(sheetShape)
-                .background(Brush.verticalGradient(listOf(Color(0xF2141D3A), Color(0xF2080D1C))))
+                .background(Brush.verticalGradient(listOf(Color(0xF0141D3A), Color(0xF0080D1C))))
                 .border(
                     1.dp,
                     Brush.verticalGradient(listOf(Color(0x6658E1FF), Color(0x22FFFFFF))),
@@ -252,8 +253,8 @@ private fun PanelContent(
                 ) { /* consume clicks so the scrim does not close the sheet */ }
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 18.dp)
-                .padding(top = 10.dp, bottom = 14.dp)
+                .padding(horizontal = 14.dp)
+                .padding(top = 8.dp, bottom = 12.dp)
         ) {
             Box(
                 modifier = Modifier

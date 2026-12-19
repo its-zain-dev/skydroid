@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Handler
@@ -21,34 +22,51 @@ import com.itszain.skydroid.R
 import com.itszain.skydroid.agent.AppRegistry
 import com.itszain.skydroid.agent.EagerCommand
 import com.itszain.skydroid.agent.EagerVoiceGate
+import com.itszain.skydroid.agent.InstantCommands
+import com.itszain.skydroid.audio.GeminiFlashTranscriber
+import com.itszain.skydroid.audio.GeminiLiveTranscriber
+import com.itszain.skydroid.audio.SttSessionListener
 import com.itszain.skydroid.core.AgentPhase
 import com.itszain.skydroid.core.Prefs
 import com.itszain.skydroid.core.SkyCore
 import com.itszain.skydroid.ui.VoiceInput
 
 /**
- * Always-on voice conversation for SkyDroid.
+ * Always-on, click-free voice conversation service for SkyDroid.
  *
- * A foreground service (type microphone) owns the SpeechRecognizer so listening survives
- * switching apps, starting a task and closing the panel. The flow is modeled after Freefall:
+ * STT backends (chosen automatically when `sttEngine == auto`):
+ *  1. `GeminiLiveTranscriber` (`gemini-transcribe-live-1` over WebSocket): sub-second live
+ *     interim transcripts and ~450 ms turn finalization;
+ *  2. `GeminiFlashTranscriber` (`gemini-3.5-flash-lite` + Freefall `EnergyVad` +
+ *     `EarlySpeechDetector`): zero/minimal thinking, starts transcribing during the trailing pause;
+ *  3. Tuned Android `SpeechRecognizer` with fast silence thresholds and a 1.15 s local
+ *     partial-finalize watchdog (fallback when no API key is configured).
  *
- *  - partial transcripts arrive while the user is still speaking;
- *  - [EagerVoiceGate] looks for a safe, complete app-opening clause ("open Twitter" out of
- *    "open Twitter and post a new message") and starts the agent immediately;
- *  - the final transcript's remainder ("and post a new message") is handed to the running
- *    task as guidance via `finishEagerListening`;
- *  - stop words ("stop", "توقف", "خلاص") stop the task locally, with no model call;
- *  - if the user starts talking while SkyDroid is speaking, TTS is interrupted (barge-in);
- *  - recognizer errors from silence are retried quietly, and listening resumes after every
- *    command unless hands-free mode is turned off.
+ * Also drives:
+ *  - live mic-level updates to the floating bottom circle (`SkyCore.voice`);
+ *  - hands-free voice confirmation ("نعم/موافق" or "لا/إلغاء");
+ *  - Freefall-style local instant commands (scroll, pages, repeat, back/home/recents, URLs,
+ *    system settings, volume, flashlight, ANY installed app) with zero model call;
+ *  - eager app/option opening on partial transcripts while the user is still talking;
+ *  - barge-in TTS interruption with echo rejection.
  */
-class VoiceService : Service(), VoiceInput.Listener {
+class VoiceService : Service(), VoiceInput.Listener, SttSessionListener {
+
+    private enum class ActiveBackend { NONE, GEMINI_LIVE, GEMINI_FLASH, ANDROID }
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: Prefs
     private lateinit var input: VoiceInput
     private lateinit var appRegistry: AppRegistry
-    private val gate = EagerVoiceGate { target -> appRegistry.resolve(target) != null }
+    private val gate = EagerVoiceGate { target ->
+        appRegistry.resolve(target) != null || InstantCommands.matchSystemOption(target) != null
+    }
+
+    private var liveStt: GeminiLiveTranscriber? = null
+    private var flashStt: GeminiFlashTranscriber? = null
+    private var activeBackend = ActiveBackend.NONE
+    private var liveDisabledForSession = false
+    private var flashDisabledForSession = false
 
     private var listening = false
     private var wantListening = false
@@ -56,19 +74,34 @@ class VoiceService : Service(), VoiceInput.Listener {
     private var bargedIn = false
     private var restart: Runnable? = null
 
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when (key) {
+            Prefs.KEY_STT_ENGINE,
+            Prefs.KEY_STT_LIVE_MODEL,
+            Prefs.KEY_STT_FLASH_MODEL,
+            Prefs.KEY_STT_LANGUAGE,
+            Prefs.KEY_API_KEY_ENC -> {
+                if (wantListening) {
+                    liveDisabledForSession = false
+                    flashDisabledForSession = false
+                    restartCurrentBackend()
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
-        input = VoiceInput(this, this)
         appRegistry = AppRegistry(this)
+        input = VoiceInput(this, this) { prefs.sttLanguage }
+        prefs.sp.registerOnSharedPreferenceChangeListener(prefsListener)
         ensureChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                // Stopped from the notification action: remember it so opening the app
-                // does not silently re-arm the microphone.
                 prefs.voiceEnabled = false
                 shutdown()
                 return START_NOT_STICKY
@@ -78,7 +111,7 @@ class VoiceService : Service(), VoiceInput.Listener {
                 if (!startInForeground()) return START_NOT_STICKY
                 wantListening = true
                 bargedIn = false
-                if (!listening) beginListening()
+                if (!listening && activeBackend == ActiveBackend.NONE) beginListening()
             }
         }
         return START_NOT_STICKY
@@ -125,7 +158,7 @@ class VoiceService : Service(), VoiceInput.Listener {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sky_mark)
             .setContentTitle("SkyDroid يستمع")
-            .setContentText("تحدّث مباشرة — يبدأ التنفيذ فور وضوح أول أمر.")
+            .setContentText("تحدّث بحرية بدون نقر — الدائرة السفلية تعرض كلامك فوراً.")
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)
@@ -137,9 +170,6 @@ class VoiceService : Service(), VoiceInput.Listener {
 
     private fun startInForeground(): Boolean {
         if (foreground) return true
-        // Enter the foreground state first. The service is started with
-        // startForegroundService(); stopping before startForeground() would trip
-        // ForegroundServiceDidNotStartInTimeException on Android 12+.
         val entered = try {
             startForeground(
                 NOTIFICATION_ID,
@@ -152,6 +182,7 @@ class VoiceService : Service(), VoiceInput.Listener {
             SkyCore.updateVoice {
                 it.copy(
                     listening = false,
+                    micLevel = 0f,
                     error = "تعذّر تشغيل الاستماع في الخلفية: ${t.message?.take(80) ?: "خطأ"}"
                 )
             }
@@ -163,14 +194,14 @@ class VoiceService : Service(), VoiceInput.Listener {
         }
         if (SkyCore.controller == null) {
             SkyCore.updateVoice {
-                it.copy(listening = false, error = "فعّل خدمة SkyDroid من إعدادات إمكانية الوصول أولاً.")
+                it.copy(listening = false, micLevel = 0f, error = "فعّل خدمة SkyDroid من إعدادات إمكانية الوصول أولاً.")
             }
             shutdown()
             return false
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             SkyCore.updateVoice {
-                it.copy(listening = false, error = "إذن الميكروفون مطلوب للأوامر الصوتية.")
+                it.copy(listening = false, micLevel = 0f, error = "إذن الميكروفون مطلوب للأوامر الصوتية.")
             }
             shutdown()
             return false
@@ -178,20 +209,119 @@ class VoiceService : Service(), VoiceInput.Listener {
         return true
     }
 
-    // --------------------------------------------------------------- listening
+    // --------------------------------------------------------------- backend selection
+
+    private fun chooseBackend(): ActiveBackend {
+        val apiKey = prefs.apiKey
+        val pref = prefs.sttEngine
+        if (pref == Prefs.STT_ANDROID || apiKey.isBlank()) return ActiveBackend.ANDROID
+        if (pref == Prefs.STT_GEMINI_FLASH) {
+            return if (!flashDisabledForSession) ActiveBackend.GEMINI_FLASH else ActiveBackend.ANDROID
+        }
+        // auto: Live WS -> Flash VAD -> tuned Android SpeechRecognizer
+        return when {
+            !liveDisabledForSession -> ActiveBackend.GEMINI_LIVE
+            !flashDisabledForSession -> ActiveBackend.GEMINI_FLASH
+            else -> ActiveBackend.ANDROID
+        }
+    }
+
+    private fun sttLanguageForGemini(): String = when (prefs.sttLanguage) {
+        Prefs.STT_LANG_AUTO -> ""
+        Prefs.STT_LANG_EN -> "en-US"
+        else -> "ar-SA"
+    }
+
+    private fun stopAllBackends() {
+        restart?.let { handler.removeCallbacks(it) }
+        restart = null
+        liveStt?.stop()
+        liveStt = null
+        flashStt?.stop()
+        flashStt = null
+        try { input.stop() } catch (_: Throwable) {}
+        activeBackend = ActiveBackend.NONE
+        listening = false
+    }
+
+    private fun restartCurrentBackend() {
+        stopAllBackends()
+        if (wantListening) {
+            handler.postDelayed({
+                if (wantListening && activeBackend == ActiveBackend.NONE) beginListening()
+            }, 180L)
+        }
+    }
 
     private fun beginListening() {
-        if (!wantListening || listening) return
+        if (!wantListening) return
+        val backend = chooseBackend()
+        when (backend) {
+            ActiveBackend.GEMINI_LIVE -> {
+                activeBackend = ActiveBackend.GEMINI_LIVE
+                listening = true
+                bargedIn = false
+                SkyCore.updateVoice {
+                    it.copy(
+                        listening = true,
+                        partial = "",
+                        error = null,
+                        eagerActive = gate.goal != null,
+                        backend = "Gemini Live"
+                    )
+                }
+                val vocab = try { appRegistry.vocabularyHints() } catch (_: Throwable) { emptyList() }
+                val live = GeminiLiveTranscriber(
+                    apiKey = prefs.apiKey,
+                    model = prefs.sttLiveModel,
+                    languageCode = sttLanguageForGemini(),
+                    customVocabulary = vocab,
+                    listener = this
+                )
+                liveStt = live
+                live.start()
+            }
+            ActiveBackend.GEMINI_FLASH -> {
+                activeBackend = ActiveBackend.GEMINI_FLASH
+                listening = true
+                bargedIn = false
+                SkyCore.updateVoice {
+                    it.copy(
+                        listening = true,
+                        partial = "",
+                        error = null,
+                        eagerActive = gate.goal != null,
+                        backend = "Gemini Flash VAD"
+                    )
+                }
+                val flash = GeminiFlashTranscriber(
+                    apiKey = prefs.apiKey,
+                    model = prefs.sttFlashModel,
+                    languageCode = sttLanguageForGemini(),
+                    listener = this
+                )
+                flashStt = flash
+                flash.start()
+            }
+            ActiveBackend.ANDROID -> beginAndroidListening()
+            ActiveBackend.NONE -> Unit
+        }
+    }
+
+    private fun beginAndroidListening() {
+        if (!wantListening) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             SkyCore.updateVoice {
                 it.copy(
                     listening = false,
-                    error = "خدمة التعرف على الصوت غير متاحة على هذا الجهاز. استخدم الكتابة."
+                    micLevel = 0f,
+                    error = "خدمة التعرف على الصوت غير متاحة. أضف مفتاح Gemini API لاستخدام الوضع السريع."
                 )
             }
             shutdown()
             return
         }
+        activeBackend = ActiveBackend.ANDROID
         listening = true
         bargedIn = false
         SkyCore.updateVoice {
@@ -199,23 +329,21 @@ class VoiceService : Service(), VoiceInput.Listener {
                 listening = true,
                 partial = "",
                 error = null,
-                eagerActive = gate.goal != null
+                eagerActive = gate.goal != null,
+                backend = "Android"
             )
         }
         try {
             input.start()
         } catch (_: Throwable) {
             listening = false
-            SkyCore.updateVoice { it.copy(listening = false, partial = "") }
-            scheduleRestart(600L, continuingListen = true)
+            activeBackend = ActiveBackend.NONE
+            SkyCore.updateVoice { it.copy(listening = false, partial = "", micLevel = 0f) }
+            scheduleAndroidRestart(450L, continuingListen = true)
         }
     }
 
-    /**
-     * Schedules the next recognizer start. In hands-free mode listening always resumes; in
-     * one-shot mode it resumes while waiting for the first command but stops after a final.
-     */
-    private fun scheduleRestart(delayMs: Long, continuingListen: Boolean = false) {
+    private fun scheduleAndroidRestart(delayMs: Long, continuingListen: Boolean = false) {
         restart?.let { handler.removeCallbacks(it) }
         restart = null
         if (!wantListening) return
@@ -225,15 +353,58 @@ class VoiceService : Service(), VoiceInput.Listener {
         }
         val runnable = Runnable {
             restart = null
-            if (wantListening && !listening) beginListening()
+            if (wantListening && activeBackend != ActiveBackend.GEMINI_LIVE && activeBackend != ActiveBackend.GEMINI_FLASH) {
+                beginListening()
+            }
         }
         restart = runnable
         handler.postDelayed(runnable, delayMs.coerceAtLeast(120L))
     }
 
+    // --------------------------------------------------------- SttSessionListener (Gemini Live / Flash)
+
+    override fun onReady(backendLabel: String) {
+        listening = true
+        SkyCore.updateVoice { it.copy(listening = true, error = null, backend = backendLabel) }
+    }
+
+    override fun onMicLevel(level: Float) {
+        SkyCore.updateVoice { it.copy(micLevel = level) }
+    }
+
+    override fun onFinal(text: String) {
+        onResult(text)
+    }
+
+    override fun onError(message: String, transient: Boolean, fatalForModel: Boolean) {
+        if (fatalForModel) {
+            when (activeBackend) {
+                ActiveBackend.GEMINI_LIVE -> liveDisabledForSession = true
+                ActiveBackend.GEMINI_FLASH -> flashDisabledForSession = true
+                else -> Unit
+            }
+            SkyCore.controller?.flashOrbStatus(message, isError = false)
+            restartCurrentBackend()
+            return
+        }
+        if (!transient) {
+            stopAllBackends()
+            SkyCore.updateVoice {
+                it.copy(listening = false, partial = "", micLevel = 0f, error = message)
+            }
+            shutdown()
+            return
+        }
+        SkyCore.updateVoice { it.copy(error = message) }
+    }
+
+    // --------------------------------------------------------- VoiceInput.Listener (Android + shared)
+
     override fun onListeningChanged(listening: Boolean) {
-        this.listening = listening
-        SkyCore.updateVoice { it.copy(listening = listening) }
+        if (activeBackend == ActiveBackend.ANDROID) {
+            this.listening = listening
+            SkyCore.updateVoice { it.copy(listening = listening, micLevel = if (listening) it.micLevel else 0f) }
+        }
     }
 
     override fun onSpeechStarted() = Unit
@@ -242,8 +413,7 @@ class VoiceService : Service(), VoiceInput.Listener {
         SkyCore.updateVoice { it.copy(partial = text, error = null) }
         if (text.isBlank()) return
 
-        // Barge-in: any real user speech while the agent is talking interrupts TTS. Speech
-        // that matches what SkyDroid itself just said is echo and is left alone.
+        // Barge-in: any real user speech while the agent is talking interrupts TTS.
         val speaking = SkyCore.agentSpeaking.value || SkyCore.msSinceAgentSpeech() < 900L
         if (speaking && !isEcho(text)) {
             bargedIn = true
@@ -264,74 +434,113 @@ class VoiceService : Service(), VoiceInput.Listener {
         val speaking = SkyCore.agentSpeaking.value || SkyCore.msSinceAgentSpeech() < 900L
         val echo = !bargedIn && speaking && isEcho(text)
         val interrupted = bargedIn
-        listening = false
         bargedIn = false
+        val isStreaming = activeBackend == ActiveBackend.GEMINI_LIVE || activeBackend == ActiveBackend.GEMINI_FLASH
+        if (!isStreaming) {
+            listening = false
+            activeBackend = ActiveBackend.NONE
+        }
         if (echo) {
-            // Echo is not a user turn: keep listening even in one-shot mode.
-            SkyCore.updateVoice { it.copy(listening = false, partial = "") }
-            scheduleRestart(260L, continuingListen = true)
+            SkyCore.updateVoice { it.copy(listening = isStreaming, partial = "") }
+            if (!isStreaming) scheduleAndroidRestart(200L, continuingListen = true)
             return
         }
-        SkyCore.updateVoice { it.copy(listening = false, partial = "", lastHeard = text) }
+        val now = System.currentTimeMillis()
+        SkyCore.updateVoice {
+            it.copy(
+                listening = isStreaming,
+                partial = "",
+                lastHeard = text,
+                lastHeardAtMs = now,
+                error = null
+            )
+        }
         handleFinal(text.trim(), interrupted)
-        scheduleRestart(320L)
+        if (!isStreaming) scheduleAndroidRestart(220L)
     }
 
     private fun handleFinal(text: String, interrupted: Boolean = false) {
         if (text.isBlank()) return
+        val controller = SkyCore.controller ?: return
+
         if (EagerCommand.isStop(text)) {
-            SkyCore.controller?.stopSpeaking()
-            SkyCore.controller?.stopTask("توقفت")
+            controller.stopSpeaking()
+            controller.stopTask("توقفت")
+            controller.flashOrbStatus("توقفت")
             gate.reset()
             SkyCore.updateVoice { it.copy(eagerActive = false) }
             return
         }
+
         val st = SkyCore.state.value
+
+        // Hands-free confirmation: no tap needed to approve or cancel a sensitive action!
+        if (st.phase == AgentPhase.WAITING_CONFIRM) {
+            when {
+                InstantCommands.isYes(text) -> {
+                    controller.confirmPending(true)
+                    controller.flashOrbStatus("تم التأكيد")
+                    return
+                }
+                InstantCommands.isNo(text) -> {
+                    controller.confirmPending(false)
+                    controller.flashOrbStatus("أُلغي الإجراء")
+                    return
+                }
+            }
+        }
+
         val eagerGoal = gate.goal
         if (eagerGoal != null) {
-            SkyCore.controller?.finishEagerListening(text)
+            controller.finishEagerListening(text)
             gate.reset()
             SkyCore.updateVoice { it.copy(eagerActive = false) }
             return
         }
+
         when {
-            st.phase == AgentPhase.WAITING_USER -> SkyCore.controller?.continueAfterUser(text)
+            st.phase == AgentPhase.WAITING_USER -> controller.continueAfterUser(text)
             st.phase.isActive -> if (interrupted || EagerCommand.looksLikeGuidance(text)) {
-                SkyCore.controller?.addGuidance(text)
+                controller.addGuidance(text)
+                controller.flashOrbStatus("أضفت توجيهك")
             }
-            EagerCommand.looksLikeCommand(text) -> SkyCore.controller?.startTask(text, initialDelayMs = 160L)
-            else -> Unit // background chatter that is not a command is ignored
+            else -> {
+                // Freefall-style local instant command (scroll, page, repeat, back/home, URL,
+                // system settings, volume, flashlight, ANY installed app) — zero model call!
+                if (controller.runInstantCommand(text)) return
+                if (EagerCommand.looksLikeCommand(text)) {
+                    controller.startTask(text, initialDelayMs = 120L)
+                }
+            }
         }
     }
 
     override fun onVoiceError(message: String, transient: Boolean) {
+        if (activeBackend != ActiveBackend.ANDROID) return
         listening = false
+        activeBackend = ActiveBackend.NONE
         if (!transient) {
             releaseEager()
             gate.reset()
             SkyCore.updateVoice {
-                it.copy(listening = false, partial = "", eagerActive = false, error = message)
+                it.copy(listening = false, partial = "", micLevel = 0f, eagerActive = false, error = message)
             }
             shutdown()
             return
         }
-        // A transient error (silence/no-match) ends the recognizer session. If an eager
-        // task is waiting for the rest of the sentence, keep the gate so a later final
-        // transcript can still complete it; the engine's grace window bounds the wait.
         val network = message.contains("الإنترنت") || message.contains("الاتصال")
         SkyCore.updateVoice {
             it.copy(
                 listening = false,
                 partial = "",
+                micLevel = 0f,
                 eagerActive = gate.goal != null,
                 error = if (network) message else null
             )
         }
-        // Silence and busy errors retry quietly; network errors retry more slowly.
-        scheduleRestart(if (network) 1800L else 300L, continuingListen = true)
+        scheduleAndroidRestart(if (network) 1400L else 220L, continuingListen = true)
     }
 
-    /** If a sentence was started eagerly, let the engine stop waiting for its remainder. */
     private fun releaseEager() {
         if (gate.goal != null) {
             SkyCore.controller?.finishEagerListening("")
@@ -340,11 +549,6 @@ class VoiceService : Service(), VoiceInput.Listener {
         }
     }
 
-    /**
-     * True when [text] is probably the recognizer hearing SkyDroid's own TTS output.
-     * Compares normalized words, not raw substrings: a short user word such as "لا"
-     * must not match inside a longer Arabic word the agent said.
-     */
     private fun isEcho(text: String): Boolean {
         val spoken = SkyCore.lastAgentSpeech
         if (spoken.isBlank()) return false
@@ -372,22 +576,13 @@ class VoiceService : Service(), VoiceInput.Listener {
 
     private fun shutdown() {
         wantListening = false
-        restart?.let { handler.removeCallbacks(it) }
-        restart = null
+        stopAllBackends()
         releaseEager()
-        try {
-            input.destroy()
-        } catch (_: Throwable) {
-            // ignore
-        }
+        try { input.destroy() } catch (_: Throwable) {}
         gate.reset()
-        SkyCore.updateVoice { it.copy(listening = false, partial = "", eagerActive = false) }
+        SkyCore.updateVoice { it.copy(listening = false, partial = "", micLevel = 0f, eagerActive = false) }
         if (foreground) {
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } catch (_: Throwable) {
-                // ignore
-            }
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
             foreground = false
         }
         stopSelf()
@@ -395,16 +590,12 @@ class VoiceService : Service(), VoiceInput.Listener {
 
     override fun onDestroy() {
         wantListening = false
-        restart?.let { handler.removeCallbacks(it) }
-        restart = null
+        try { prefs.sp.unregisterOnSharedPreferenceChangeListener(prefsListener) } catch (_: Throwable) {}
+        stopAllBackends()
         releaseEager()
-        try {
-            input.destroy()
-        } catch (_: Throwable) {
-            // ignore
-        }
+        try { input.destroy() } catch (_: Throwable) {}
         gate.reset()
-        SkyCore.updateVoice { it.copy(listening = false, partial = "", eagerActive = false) }
+        SkyCore.updateVoice { it.copy(listening = false, partial = "", micLevel = 0f, eagerActive = false) }
         foreground = false
         super.onDestroy()
     }
@@ -423,7 +614,7 @@ class VoiceService : Service(), VoiceInput.Listener {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (_: Throwable) {
-                // The caller is an activity; if the system refuses, the UI error is set by the bridge.
+                // Background start restrictions on Android 14/15; MainActivity will start it on open.
             }
         }
 
@@ -431,11 +622,7 @@ class VoiceService : Service(), VoiceInput.Listener {
             try {
                 context.startService(Intent(context, VoiceService::class.java).setAction(ACTION_STOP))
             } catch (_: Throwable) {
-                try {
-                    context.stopService(Intent(context, VoiceService::class.java))
-                } catch (_: Throwable) {
-                    // ignore
-                }
+                try { context.stopService(Intent(context, VoiceService::class.java)) } catch (_: Throwable) {}
             }
         }
     }

@@ -66,7 +66,13 @@ data class VoiceUiState(
     val error: String? = null,
     /** True while the agent is already executing the first clause of a sentence still being spoken. */
     val eagerActive: Boolean = false,
-    val lastHeard: String = ""
+    val lastHeard: String = "",
+    /** Timestamp when [lastHeard] was captured so the bottom orb can briefly display then clear it. */
+    val lastHeardAtMs: Long = 0L,
+    /** Normalized microphone level (0..1) used to animate the floating bottom circle. */
+    val micLevel: Float = 0f,
+    /** Short label of the active STT backend (e.g. "Gemini Live", "Gemini Flash VAD", "Android"). */
+    val backend: String = ""
 )
 
 interface SkyController {
@@ -90,4 +96,8 @@ interface SkyController {
     fun finishEagerListening(finalText: String) {}
     /** Stops any spoken reply immediately (barge-in). */
     fun stopSpeaking() {}
+    /** Shows a brief status toast/caption on the floating bottom voice orb without opening a panel. */
+    fun flashOrbStatus(text: String, isError: Boolean = false) {}
+    /** Executes a local Freefall-style instant command with no model call. Returns true if handled. */
+    fun runInstantCommand(text: String): Boolean = false
 }

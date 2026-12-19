@@ -70,11 +70,37 @@ class Prefs(context: Context) {
 
     /** Set once the user has started the voice conversation; lets the app re-arm it on open. */
     var voiceEnabled: Boolean
-        get() = sp.getBoolean(KEY_VOICE_ENABLED, false)
+        get() = sp.getBoolean(KEY_VOICE_ENABLED, true)
         set(value) = sp.edit().putBoolean(KEY_VOICE_ENABLED, value).apply()
 
+    /** Speech-to-text backend: auto (Live WS -> Flash VAD -> Android), gemini_flash, or android. */
+    var sttEngine: String
+        get() = sp.getString(KEY_STT_ENGINE, STT_AUTO) ?: STT_AUTO
+        set(value) = sp.edit().putString(KEY_STT_ENGINE, value).apply()
+
+    /** Gemini streaming STT model (default: gemini-transcribe-live-1). */
+    var sttLiveModel: String
+        get() = sp.getString(KEY_STT_LIVE_MODEL, DEFAULT_STT_LIVE_MODEL) ?: DEFAULT_STT_LIVE_MODEL
+        set(value) = sp.edit().putString(KEY_STT_LIVE_MODEL, value.trim().ifEmpty { DEFAULT_STT_LIVE_MODEL }).apply()
+
+    /** Gemini Flash VAD STT fallback model (default: gemini-3.5-flash-lite). */
+    var sttFlashModel: String
+        get() = sp.getString(KEY_STT_FLASH_MODEL, DEFAULT_STT_FLASH_MODEL) ?: DEFAULT_STT_FLASH_MODEL
+        set(value) = sp.edit().putString(KEY_STT_FLASH_MODEL, value.trim().ifEmpty { DEFAULT_STT_FLASH_MODEL }).apply()
+
+    /** Spoken language hint: "auto", "ar-SA", or "en-US". */
+    var sttLanguage: String
+        get() = sp.getString(KEY_STT_LANGUAGE, STT_LANG_AR) ?: STT_LANG_AR
+        set(value) = sp.edit().putString(KEY_STT_LANGUAGE, value).apply()
+
+    /** Minimal non-clickable floating circle at the bottom displaying live speech text. */
+    var showVoiceOrb: Boolean
+        get() = sp.getBoolean(KEY_SHOW_VOICE_ORB, true)
+        set(value) = sp.edit().putBoolean(KEY_SHOW_VOICE_ORB, value).apply()
+
+    /** Optional draggable side bubble to open the text panel manually (off by default: orb is click-free). */
     var showBubble: Boolean
-        get() = sp.getBoolean(KEY_SHOW_BUBBLE, true)
+        get() = sp.getBoolean(KEY_SHOW_BUBBLE, false)
         set(value) = sp.edit().putBoolean(KEY_SHOW_BUBBLE, value).apply()
 
     /**
@@ -99,6 +125,14 @@ class Prefs(context: Context) {
         const val MODEL_DECISION_2 = "gemini-decision-2"
         const val MODEL_DECISION_1 = "gemini-decision-1"
         const val DEFAULT_TEXT_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_STT_LIVE_MODEL = "gemini-transcribe-live-1"
+        const val DEFAULT_STT_FLASH_MODEL = "gemini-3.5-flash-lite"
+        const val STT_AUTO = "auto"
+        const val STT_GEMINI_FLASH = "gemini_flash"
+        const val STT_ANDROID = "android"
+        const val STT_LANG_AUTO = "auto"
+        const val STT_LANG_AR = "ar-SA"
+        const val STT_LANG_EN = "en-US"
         const val SPEED_DEFAULT = "default"
         const val SPEED_FASTEST = "fastest"
 
@@ -114,10 +148,15 @@ class Prefs(context: Context) {
         private const val KEY_HANDS_FREE_VOICE = "hands_free_voice"
         private const val KEY_EAGER_VOICE = "eager_voice"
         private const val KEY_VOICE_ENABLED = "voice_enabled"
+        const val KEY_STT_ENGINE = "stt_engine"
+        const val KEY_STT_LIVE_MODEL = "stt_live_model"
+        const val KEY_STT_FLASH_MODEL = "stt_flash_model"
+        const val KEY_STT_LANGUAGE = "stt_language"
         private const val KEY_PATIENT_MODE = "patient_mode"
         const val PREFS_NAME = "skydroid_prefs"
         const val KEY_SHOW_BUBBLE = "show_bubble"
-        private const val KEY_API_KEY_ENC = "api_key_enc"
+        const val KEY_SHOW_VOICE_ORB = "show_voice_orb"
+        const val KEY_API_KEY_ENC = "api_key_enc"
         private const val KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "skydroid_master_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

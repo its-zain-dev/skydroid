@@ -77,6 +77,7 @@ class AgentEngine(
     private var eagerPending = false
     private var eagerRevision = 0
     private var eagerGrace: CompletableDeferred<Unit>? = null
+    private var lastScroll: InstantCommands.ScrollState? = null
 
     @Volatile
     private var pauseRequested = false
@@ -283,6 +284,228 @@ class AgentEngine(
 
     override fun stopSpeaking() {
         tts.stop()
+    }
+
+    override fun flashOrbStatus(text: String, isError: Boolean) {
+        overlays.flashOrbStatus(text, isError)
+    }
+
+    /**
+     * Executes a local Freefall-style instant command with zero model call.
+     * Returns true if handled locally, false if the request should go to Gemini Decisions.
+     */
+    override fun runInstantCommand(text: String): Boolean {
+        val nowMs = SystemClock.elapsedRealtime()
+        val currentPkg = service.activeWindowPackage()
+        val intent = InstantCommands.match(text, lastScroll = lastScroll, nowMs = nowMs, currentApp = currentPkg)
+            ?: return false
+        val sw = service.screenWidth.coerceAtLeast(360)
+        val sh = service.screenHeight.coerceAtLeast(640)
+
+        return when (intent.kind) {
+            InstantCommands.Kind.OPEN_URL -> {
+                if (InstantCommands.linkError(intent.text) != null) {
+                    overlays.flashOrbStatus("رابط غير مسموح", isError = true)
+                    true
+                } else {
+                    val ok = appRegistry.openUrl(intent.text)
+                    overlays.flashOrbStatus(if (ok) "فتحت الرابط" else "تعذّر فتح الرابط", isError = !ok)
+                    true
+                }
+            }
+            InstantCommands.Kind.OPEN_SYSTEM_OPTION -> {
+                val ok = appRegistry.openSystemOption(intent.systemOption)
+                val label = appRegistry.systemOptionLabel(intent.systemOption)
+                overlays.flashOrbStatus(if (ok) "فتحت $label" else "تعذّر فتح $label", isError = !ok)
+                true
+            }
+            InstantCommands.Kind.OPEN_APP -> {
+                val app = appRegistry.resolve(intent.text) ?: return false
+                val ok = appRegistry.launch(app.packageName)
+                overlays.flashOrbStatus(if (ok) "فتحت ${app.label}" else "تعذّر فتح ${app.label}", isError = !ok)
+                true
+            }
+            InstantCommands.Kind.SCROLL,
+            InstantCommands.Kind.REPEAT_SCROLL -> {
+                val (dir, fraction) = InstantCommands.scrollFraction(intent, lastScroll)
+                lastScroll = InstantCommands.ScrollState(nowMs, dir, fraction)
+                val label = when (dir) {
+                    InstantCommands.Direction.UP -> "تمرير لأعلى"
+                    InstantCommands.Direction.DOWN -> "تمرير لأسفل"
+                    InstantCommands.Direction.LEFT -> "تمرير لليسار"
+                    InstantCommands.Direction.RIGHT -> "تمرير لليمين"
+                }
+                overlays.flashOrbStatus(label)
+                scope.launch {
+                    val cx = sw / 2
+                    val cy = sh / 2
+                    val verticalSpan = (sh * fraction).toInt().coerceIn(160, (sh * 0.78).toInt())
+                    val horizSpan = (sw * fraction).toInt().coerceIn(140, (sw * 0.78).toInt())
+                    val margin = 36
+                    val (sx, sy, ex, ey) = when (dir) {
+                        InstantCommands.Direction.DOWN -> listOf(
+                            cx, (cy + verticalSpan / 2).coerceAtMost(sh - margin),
+                            cx, (cy - verticalSpan / 2).coerceAtLeast(margin)
+                        )
+                        InstantCommands.Direction.UP -> listOf(
+                            cx, (cy - verticalSpan / 2).coerceAtLeast(margin),
+                            cx, (cy + verticalSpan / 2).coerceAtMost(sh - margin)
+                        )
+                        InstantCommands.Direction.RIGHT -> listOf(
+                            (cx + horizSpan / 2).coerceAtMost(sw - margin), cy,
+                            (cx - horizSpan / 2).coerceAtLeast(margin), cy
+                        )
+                        InstantCommands.Direction.LEFT -> listOf(
+                            (cx - horizSpan / 2).coerceAtLeast(margin), cy,
+                            (cx + horizSpan / 2).coerceAtMost(sw - margin), cy
+                        )
+                    }
+                    withPassThrough { executor.swipe(sx, sy, ex, ey, 220L) }
+                }
+                true
+            }
+            InstantCommands.Kind.BACK -> {
+                overlays.flashOrbStatus("رجوع")
+                scope.launch { executor.globalAction(AccessibilityService.GLOBAL_ACTION_BACK) }
+                true
+            }
+            InstantCommands.Kind.HOME -> {
+                overlays.flashOrbStatus("الرئيسية")
+                scope.launch { executor.globalAction(AccessibilityService.GLOBAL_ACTION_HOME) }
+                true
+            }
+            InstantCommands.Kind.RECENTS -> {
+                overlays.flashOrbStatus("التطبيقات الأخيرة")
+                scope.launch { executor.globalAction(AccessibilityService.GLOBAL_ACTION_RECENTS) }
+                true
+            }
+            InstantCommands.Kind.NOTIFICATIONS -> {
+                overlays.flashOrbStatus("الإشعارات")
+                scope.launch { executor.globalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) }
+                true
+            }
+            InstantCommands.Kind.QUICK_SETTINGS -> {
+                overlays.flashOrbStatus("الإعدادات السريعة")
+                scope.launch { executor.globalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS) }
+                true
+            }
+            InstantCommands.Kind.SCREENSHOT -> {
+                overlays.flashOrbStatus("لقطة شاشة")
+                scope.launch {
+                    overlays.setCaptureHidden(true)
+                    delay(60L)
+                    executor.globalAction(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
+                    delay(120L)
+                    overlays.setCaptureHidden(false)
+                }
+                true
+            }
+            InstantCommands.Kind.RELOAD -> {
+                overlays.flashOrbStatus("تحديث الصفحة")
+                scope.launch {
+                    val cx = sw / 2
+                    withPassThrough { executor.swipe(cx, (sh * 0.28f).toInt(), cx, (sh * 0.72f).toInt(), 260L) }
+                }
+                true
+            }
+            InstantCommands.Kind.ZOOM_IN -> {
+                overlays.flashOrbStatus("تكبير")
+                scope.launch { withPassThrough { executor.pinchZoom(true) } }
+                true
+            }
+            InstantCommands.Kind.ZOOM_OUT -> {
+                overlays.flashOrbStatus("تصغير")
+                scope.launch { withPassThrough { executor.pinchZoom(false) } }
+                true
+            }
+            InstantCommands.Kind.CLICK -> {
+                overlays.flashOrbStatus("نقر")
+                scope.launch {
+                    overlays.ripple(sw / 2, sh / 2, EffectCanvasView.COLOR_CYAN)
+                    withPassThrough { executor.tapPoint(sw / 2, sh / 2) }
+                }
+                true
+            }
+            InstantCommands.Kind.DOUBLE_CLICK -> {
+                overlays.flashOrbStatus("نقر مزدوج")
+                scope.launch {
+                    overlays.ripple(sw / 2, sh / 2, EffectCanvasView.COLOR_CYAN)
+                    withPassThrough { executor.doubleTapPoint(sw / 2, sh / 2) }
+                }
+                true
+            }
+            InstantCommands.Kind.LONG_PRESS -> {
+                overlays.flashOrbStatus("ضغط مطوّل")
+                scope.launch {
+                    overlays.ripple(sw / 2, sh / 2, EffectCanvasView.COLOR_AMBER)
+                    withPassThrough { executor.longPressPoint(sw / 2, sh / 2) }
+                }
+                true
+            }
+            InstantCommands.Kind.PRESS_ENTER -> {
+                overlays.flashOrbStatus("إدخال ⏎")
+                scope.launch { executor.pressEnter() }
+                true
+            }
+            InstantCommands.Kind.TYPE_TEXT -> {
+                val focused = executor.findFocusedInput() ?: return false
+                if (focused.isPassword || RiskHeuristics.isSecretField(focused.contentDescription?.toString(), focused.viewIdResourceName, focused.text?.toString())) {
+                    overlays.flashOrbStatus("حقل محمي — اكتب بنفسك", isError = true)
+                    return true
+                }
+                val toType = intent.text
+                overlays.flashOrbStatus("كتابة: ${RiskHeuristics.preview(toType, 36)}")
+                scope.launch {
+                    val outcome = executor.inputText(null, null, sw / 2, sh / 2, toType)
+                    if (!outcome.success) {
+                        overlays.flashOrbStatus(outcome.failure ?: "تعذّرت الكتابة", isError = true)
+                    }
+                }
+                true
+            }
+            InstantCommands.Kind.VOLUME_UP -> adjustVolume(android.media.AudioManager.ADJUST_RAISE, "رفع الصوت")
+            InstantCommands.Kind.VOLUME_DOWN -> adjustVolume(android.media.AudioManager.ADJUST_LOWER, "خفض الصوت")
+            InstantCommands.Kind.VOLUME_MUTE -> adjustVolume(android.media.AudioManager.ADJUST_TOGGLE_MUTE, "كتم الصوت")
+            InstantCommands.Kind.TORCH_ON -> setTorch(true)
+            InstantCommands.Kind.TORCH_OFF -> setTorch(false)
+            // Browser-specific desktop key chords without a global Android shortcut fall through to Gemini.
+            InstantCommands.Kind.FORWARD,
+            InstantCommands.Kind.NEW_TAB,
+            InstantCommands.Kind.FIND,
+            InstantCommands.Kind.UNDO -> false
+        }
+    }
+
+    private fun adjustVolume(direction: Int, label: String): Boolean {
+        return try {
+            val am = service.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
+            am.adjustStreamVolume(
+                android.media.AudioManager.STREAM_MUSIC,
+                direction,
+                android.media.AudioManager.FLAG_SHOW_UI
+            )
+            overlays.flashOrbStatus(label)
+            true
+        } catch (_: Throwable) {
+            overlays.flashOrbStatus("تعذّر تعديل الصوت", isError = true)
+            true
+        }
+    }
+
+    private fun setTorch(enabled: Boolean): Boolean {
+        return try {
+            val cm = service.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                chars.get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false
+            cm.setTorchMode(cameraId, enabled)
+            overlays.flashOrbStatus(if (enabled) "تم تشغيل الفلاش" else "تم إطفاء الفلاش")
+            true
+        } catch (_: Throwable) {
+            overlays.flashOrbStatus("تعذّر التحكم بالفلاش", isError = true)
+            true
+        }
     }
 
     override fun confirmPending(allow: Boolean) {
@@ -1282,6 +1505,10 @@ class AgentEngine(
     private fun prelaunchOpenApp(goal: String): String? {
         val clause = EagerCommand.firstActionableClause(goal) ?: goal
         val target = EagerCommand.openAppTarget(clause) ?: return null
+        val sysOpt = InstantCommands.matchSystemOption(target)
+        if (sysOpt != null && sysOpt != "settings") {
+            return if (appRegistry.openSystemOption(sysOpt)) appRegistry.systemOptionLabel(sysOpt) else null
+        }
         val app = appRegistry.resolve(target) ?: return null
         return if (appRegistry.launch(app.packageName)) app.label else null
     }

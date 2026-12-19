@@ -71,12 +71,31 @@ class OverlayController(
     private var hudStop: ImageButton? = null
     private var hudHideJob: Job? = null
 
+    private var orbView: VoiceOrbView? = null
+    private var orbParams: WindowManager.LayoutParams? = null
+    private var orbFlashText: String? = null
+    private var orbFlashError: Boolean = false
+    private var orbFlashJob: Job? = null
+    private var lastHeardClearJob: Job? = null
+    private var latestState: AgentUiState = SkyCore.state.value
+    private var latestVoice: com.itszain.skydroid.core.VoiceUiState = SkyCore.voice.value
+
     private var effectView: EffectCanvasView? = null
     private var effectParams: WindowManager.LayoutParams? = null
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == Prefs.KEY_SHOW_BUBBLE) {
-            if (prefs.showBubble) showBubble() else hideBubble()
+        when (key) {
+            Prefs.KEY_SHOW_BUBBLE -> if (prefs.showBubble) showBubble() else hideBubble()
+            Prefs.KEY_SHOW_VOICE_ORB -> {
+                if (prefs.showVoiceOrb) {
+                    hideHud()
+                    ensureOrb()
+                    renderOrb()
+                } else {
+                    hideOrb()
+                    onState(latestState)
+                }
+            }
         }
     }
 
@@ -85,8 +104,30 @@ class OverlayController(
         attached = true
         prefs.sp.registerOnSharedPreferenceChangeListener(prefsListener)
         if (prefs.showBubble) showBubble()
+        if (prefs.showVoiceOrb) {
+            ensureOrb()
+            renderOrb()
+        }
         scope.launch {
-            SkyCore.state.collect { onState(it) }
+            SkyCore.state.collect {
+                latestState = it
+                onState(it)
+                renderOrb()
+            }
+        }
+        scope.launch {
+            SkyCore.voice.collect { v ->
+                val prevHeardAt = latestVoice.lastHeardAtMs
+                latestVoice = v
+                if (v.lastHeardAtMs > 0L && v.lastHeardAtMs != prevHeardAt) {
+                    lastHeardClearJob?.cancel()
+                    lastHeardClearJob = scope.launch {
+                        delay(2400L)
+                        renderOrb()
+                    }
+                }
+                renderOrb()
+            }
         }
     }
 
@@ -101,10 +142,37 @@ class OverlayController(
         scope.cancel()
         hideBubble()
         hideHud()
+        hideOrb()
         removeEffects()
     }
 
+    /** Shows a short transient caption on the bottom floating circle (e.g. instant command feedback). */
+    fun flashOrbStatus(text: String, isError: Boolean = false, durationMs: Long = 1900L) {
+        orbFlashText = text.trim().ifBlank { null }
+        orbFlashError = isError
+        orbFlashJob?.cancel()
+        renderOrb()
+        if (orbFlashText != null) {
+            orbFlashJob = scope.launch {
+                delay(durationMs)
+                orbFlashText = null
+                orbFlashError = false
+                renderOrb()
+            }
+        }
+    }
+
     fun onScreenChanged() {
+        orbParams?.let { p ->
+            orbView?.let { v ->
+                p.y = navBarHeight() + dp(10f)
+                try {
+                    wm.updateViewLayout(v, p)
+                } catch (_: Throwable) {
+                    // ignore
+                }
+            }
+        }
         val params = bubbleParams ?: return
         val view = bubbleView ?: return
         val size = dp(58f)
@@ -119,6 +187,116 @@ class OverlayController(
         } catch (_: Throwable) {
             // ignore
         }
+    }
+
+    // -------------------------------------------------------------- voice orb
+
+    private fun navBarHeight(): Int {
+        val resId = service.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (resId > 0) service.resources.getDimensionPixelSize(resId) else dp(24f)
+    }
+
+    private fun ensureOrb() {
+        if (!attached || !prefs.showVoiceOrb || orbView != null) return
+        val view = VoiceOrbView(service)
+        // Completely click-free & touch pass-through: touches go directly to the app underneath.
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = navBarHeight() + dp(10f)
+            alpha = if (captureHidden) 0f else 1f
+        }
+        try {
+            wm.addView(view, params)
+        } catch (_: Throwable) {
+            return
+        }
+        orbView = view
+        orbParams = params
+    }
+
+    private fun hideOrb() {
+        val v = orbView ?: return
+        orbView = null
+        orbParams = null
+        try {
+            wm.removeView(v)
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+
+    private fun renderOrb() {
+        if (!attached) return
+        if (!prefs.showVoiceOrb) {
+            hideOrb()
+            return
+        }
+        ensureOrb()
+        val orb = orbView ?: return
+        val st = latestState
+        val v = latestVoice
+        val nowMs = System.currentTimeMillis()
+        val flash = orbFlashText
+        val recentHeard = v.lastHeard.isNotBlank() && v.lastHeardAtMs > 0L && (nowMs - v.lastHeardAtMs) < 2300L
+
+        val mode: VoiceOrbView.Mode
+        val caption: String
+        var live = false
+        when {
+            v.partial.isNotBlank() -> {
+                mode = VoiceOrbView.Mode.SPEAKING
+                caption = v.partial
+                live = true
+            }
+            flash != null -> {
+                mode = if (orbFlashError) VoiceOrbView.Mode.ERROR else VoiceOrbView.Mode.DONE
+                caption = flash
+            }
+            st.phase == AgentPhase.WAITING_CONFIRM || st.phase == AgentPhase.WAITING_USER || st.phase == AgentPhase.PAUSED -> {
+                mode = VoiceOrbView.Mode.WAITING
+                caption = st.statusLine.ifBlank { defaultStatus(st.phase) }
+            }
+            st.phase == AgentPhase.THINKING || st.phase == AgentPhase.ACTING -> {
+                mode = VoiceOrbView.Mode.WORKING
+                val lat = st.lastLatencyMs
+                val base = st.statusLine.ifBlank { defaultStatus(st.phase) }
+                caption = if (lat != null && lat > 0L) "$base · ${lat}ms" else base
+            }
+            st.phase == AgentPhase.COMPLETED && !st.noticeTitle.isNullOrBlank() && hudHideJob != null -> {
+                mode = VoiceOrbView.Mode.DONE
+                caption = st.noticeTitle.orEmpty()
+            }
+            (st.phase == AgentPhase.ERROR || st.phase == AgentPhase.REFUSED) && !st.noticeTitle.isNullOrBlank() && hudHideJob != null -> {
+                mode = VoiceOrbView.Mode.ERROR
+                caption = st.noticeTitle.orEmpty()
+            }
+            recentHeard -> {
+                mode = if (v.listening) VoiceOrbView.Mode.LISTENING else VoiceOrbView.Mode.IDLE
+                caption = v.lastHeard
+            }
+            !v.error.isNullOrBlank() -> {
+                mode = VoiceOrbView.Mode.ERROR
+                caption = v.error
+            }
+            v.listening -> {
+                mode = VoiceOrbView.Mode.LISTENING
+                caption = ""
+            }
+            else -> {
+                mode = VoiceOrbView.Mode.IDLE
+                caption = ""
+            }
+        }
+        orb.update(mode, caption, live, v.micLevel)
     }
 
     // ---------------------------------------------------------------- bubble
@@ -347,6 +525,22 @@ class OverlayController(
     }
 
     private fun onState(state: AgentUiState) {
+        // When the minimal bottom voice orb is active, keep the screen clean: no bulky top HUD
+        // bar. We still use hudHideJob as a short timer for terminal status flashes on the orb.
+        if (prefs.showVoiceOrb) {
+            hideHud()
+            hudHideJob?.cancel()
+            hudHideJob = null
+            if (state.phase == AgentPhase.IDLE) effectView?.clearAll()
+            if (state.phase.isTerminal && !state.noticeTitle.isNullOrBlank()) {
+                hudHideJob = scope.launch {
+                    delay(2400L)
+                    hudHideJob = null
+                    renderOrb()
+                }
+            }
+            return
+        }
         val show = state.phase.isActive || (state.phase.isTerminal && !state.noticeTitle.isNullOrBlank())
         if (!show) {
             hudHideJob?.cancel()
@@ -487,6 +681,7 @@ class OverlayController(
         val entries = listOfNotNull(
             bubbleView?.let { it to bubbleParams },
             hudView?.let { it to hudParams },
+            orbView?.let { it to orbParams },
             effectView?.let { it to effectParams }
         )
         for ((view, params) in entries) {

@@ -671,11 +671,12 @@ fun CommandComposer(
                         .size(8.dp)
                         .alpha(pulse)
                         .clip(CircleShape)
-                        .background(SkyColors.Red)
+                        .background(SkyColors.Cyan)
                 )
                 Spacer(Modifier.width(8.dp))
+                val label = if (voiceState.backend.isNotBlank()) " (${voiceState.backend})" else ""
                 Text(
-                    text = if (voiceState.partial.isBlank()) "أستمع إليك… تحدّث الآن" else "أستمع: ${voiceState.partial}",
+                    text = if (voiceState.partial.isBlank()) "أستمع باستمرار$label… تحدّث دون نقر" else "أسمعك: ${voiceState.partial}",
                     color = SkyColors.TextPri,
                     fontSize = 13.sp,
                     maxLines = 2,
@@ -735,7 +736,7 @@ fun CommandComposer(
         } else if (!voiceState.listening && !voiceState.eagerActive) {
             Spacer(Modifier.height(9.dp))
             Text(
-                text = "اضغط الميكروفون لبدء المحادثة الصوتية المستمرة — أبدأ التنفيذ فور وضوح أول أمر، حتى قبل أن تنهي جملتك.",
+                text = "المحادثة الصوتية تعمل تلقائياً بدون نقر — الدائرة العائمة أسفل الشاشة تعرض كلامك فوراً وتنفّذ أوامر Freefall السريعة محلياً.",
                 color = SkyColors.TextDim,
                 fontSize = 11.5.sp,
                 lineHeight = 17.sp

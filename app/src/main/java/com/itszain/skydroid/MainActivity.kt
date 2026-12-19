@@ -234,6 +234,12 @@ private fun HomeScreen(
     var textModelDraft by remember(refreshTick) { mutableStateOf(prefs.textModel) }
     var textModelSaved by remember { mutableStateOf(false) }
 
+    var sttEngine by remember(refreshTick) { mutableStateOf(prefs.sttEngine) }
+    var sttLanguage by remember(refreshTick) { mutableStateOf(prefs.sttLanguage) }
+    var sttLiveModelDraft by remember(refreshTick) { mutableStateOf(prefs.sttLiveModel) }
+    var sttFlashModelDraft by remember(refreshTick) { mutableStateOf(prefs.sttFlashModel) }
+    var sttModelsSaved by remember { mutableStateOf(false) }
+
     var cursorMs by remember(refreshTick) { mutableStateOf(prefs.cursorDurationMs.toFloat()) }
     var maxSteps by remember(refreshTick) { mutableStateOf(prefs.maxSteps.toFloat()) }
     var confirmSensitive by remember(refreshTick) { mutableStateOf(prefs.confirmSensitive) }
@@ -241,6 +247,7 @@ private fun HomeScreen(
     var voiceReplies by remember(refreshTick) { mutableStateOf(prefs.voiceReplies) }
     var handsFreeVoice by remember(refreshTick) { mutableStateOf(prefs.handsFreeVoice) }
     var eagerVoice by remember(refreshTick) { mutableStateOf(prefs.eagerVoice) }
+    var showVoiceOrb by remember(refreshTick) { mutableStateOf(prefs.showVoiceOrb) }
     var showBubble by remember(refreshTick) { mutableStateOf(prefs.showBubble) }
     var patientMode by remember(refreshTick) { mutableStateOf(prefs.patientMode) }
 
@@ -674,6 +681,85 @@ private fun HomeScreen(
             Spacer(Modifier.height(12.dp))
 
             GlassCard(modifier = Modifier.fillMaxWidth()) {
+                SettingLabel("تحويل الصوت لنص (STT)", "بث مباشر فائق السرعة مثل Freefall — يتحوّل تلقائياً إلى Flash VAD ثم أندرويد عند الحاجة")
+                Spacer(Modifier.height(8.dp))
+                SegmentedControl(
+                    options = listOf(
+                        Prefs.STT_AUTO to "تلقائي Live",
+                        Prefs.STT_GEMINI_FLASH to "Flash VAD",
+                        Prefs.STT_ANDROID to "أندرويد"
+                    ),
+                    selected = sttEngine,
+                    onSelect = { engine ->
+                        sttEngine = engine
+                        prefs.sttEngine = engine
+                    }
+                )
+                Spacer(Modifier.height(12.dp))
+                SettingLabel("لغة الصوت", "تلقائي يدعم العربية والإنجليزية معاً")
+                Spacer(Modifier.height(8.dp))
+                SegmentedControl(
+                    options = listOf(
+                        Prefs.STT_LANG_AUTO to "تلقائي",
+                        Prefs.STT_LANG_AR to "العربية",
+                        Prefs.STT_LANG_EN to "English"
+                    ),
+                    selected = sttLanguage,
+                    onSelect = { lang ->
+                        sttLanguage = lang
+                        prefs.sttLanguage = lang
+                    }
+                )
+                Spacer(Modifier.height(12.dp))
+                SettingLabel("نموذج البث المباشر (Live STT)", "الافتراضي: gemini-transcribe-live-1")
+                Spacer(Modifier.height(6.dp))
+                PlainTextField(
+                    value = sttLiveModelDraft,
+                    onValueChange = {
+                        sttLiveModelDraft = it
+                        sttModelsSaved = false
+                    },
+                    placeholder = Prefs.DEFAULT_STT_LIVE_MODEL,
+                    monospace = true
+                )
+                Spacer(Modifier.height(10.dp))
+                SettingLabel("نموذج البديل السريع (Flash VAD)", "الافتراضي: gemini-3.5-flash-lite")
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        PlainTextField(
+                            value = sttFlashModelDraft,
+                            onValueChange = {
+                                sttFlashModelDraft = it
+                                sttModelsSaved = false
+                            },
+                            placeholder = Prefs.DEFAULT_STT_FLASH_MODEL,
+                            monospace = true
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GhostButton(
+                        text = if (sttModelsSaved) "تم" else "حفظ",
+                        onClick = {
+                            prefs.sttLiveModel = sttLiveModelDraft
+                            prefs.sttFlashModel = sttFlashModelDraft
+                            sttLiveModelDraft = prefs.sttLiveModel
+                            sttFlashModelDraft = prefs.sttFlashModel
+                            sttModelsSaved = true
+                        },
+                        height = 42.dp,
+                        enabled = sttLiveModelDraft.isNotBlank() && sttFlashModelDraft.isNotBlank()
+                    )
+                }
+                if (sttModelsSaved) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("تم حفظ نماذج الصوت وتفعيلها فوراً.", color = SkyColors.Green, fontSize = 11.sp)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
                 SettingLabel("حركة المؤشر", "مدة انزلاق المؤشر المرئي إلى الهدف")
                 SettingSliderRow(
                     title = "",
@@ -760,8 +846,17 @@ private fun HomeScreen(
                     }
                 )
                 SettingSwitchRow(
-                    title = "الفقاعة العائمة",
-                    subtitle = "زر SkyDroid فوق التطبيقات لفتح اللوحة في أي وقت.",
+                    title = "الدائرة العائمة بالأسفل (بدون نقر)",
+                    subtitle = "دائرة صغيرة غير قابلة للنقر أسفل الشاشة تعرض النص الذي تقوله مباشرة وتسمعك باستمرار دون الحاجة للضغط.",
+                    checked = showVoiceOrb,
+                    onCheckedChange = {
+                        showVoiceOrb = it
+                        prefs.showVoiceOrb = it
+                    }
+                )
+                SettingSwitchRow(
+                    title = "الفقاعة الجانبية الاختيارية",
+                    subtitle = "زر SkyDroid عائم إضافي لفتح لوحة الكتابة يدوياً (معطّل افتراضياً للاكتفاء بالدائرة السفلية).",
                     checked = showBubble,
                     onCheckedChange = {
                         showBubble = it
